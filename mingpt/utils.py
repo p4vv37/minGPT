@@ -71,6 +71,62 @@ class StaticCache:
 
 # -----------------------------------------------------------------------------
 
+class PagedCache:
+    """One page table per sequence. Each physical page holds K/V for all layers."""
+
+    def __init__(self, num_layers, page_size):
+        self.num_layers = num_layers
+        self.page_size = page_size
+        self.pages = []
+        self.free_pages = []
+        self.page_table = {}
+        self.lengths = {}
+
+    def __len__(self):
+        # GPT advances all sequences in a batch together.
+        return next(iter(self.lengths.values()))[0] if self.lengths else 0
+
+    def free(self, seq):
+        self.free_pages.extend(self.page_table.pop(seq))
+        del self.lengths[seq]
+
+    def append(self, seq, layer, key, value):
+        # A single sequence has shape (heads, tokens, head_size).
+        if seq not in self.page_table:
+            self.page_table[seq] = []
+            self.lengths[seq] = [0] * self.num_layers
+        table = self.page_table[seq]
+        heads, tokens, dim = key.shape
+        for t in range(tokens):
+            page, offset = divmod(self.lengths[seq][layer], self.page_size)
+            if page == len(table):
+                if not self.free_pages:
+                    shape = (self.num_layers, heads, self.page_size, dim)
+                    self.pages.append((key.new_empty(shape), value.new_empty(shape)))
+                    self.free_pages.append(len(self.pages) - 1)
+                table.append(self.free_pages.pop())
+
+            keys, values = self.pages[table[page]]
+            keys[layer, :, offset] = key[:, t]
+            values[layer, :, offset] = value[:, t]
+            self.lengths[seq][layer] += 1
+
+    def __getitem__(self, layer):
+        # Gather pages in logical order for ordinary attention.
+        def gather(seq, kv):
+            blocks = [self.pages[p][kv][layer] for p in self.page_table[seq]]
+            return torch.cat(blocks, dim=1)[:, :self.lengths[seq][layer]]
+
+        return tuple(torch.stack([gather(seq, kv) for seq in sorted(self.lengths)])
+                     for kv in (0, 1))
+
+    def update(self, layer_idx, key, value):
+        for seq in range(key.size(0)):
+            self.append(seq, layer_idx, key[seq], value[seq])
+        return self[layer_idx]
+
+# -----------------------------------------------------------------------------
+
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
