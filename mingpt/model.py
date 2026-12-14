@@ -26,6 +26,45 @@ class NewGELU(nn.Module):
     def forward(self, x):
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
+def flash_attention(q, k, v, tile_size, dropout):
+    """Educational causal FlashAttention forward. Shapes: (batch, heads, tokens, head_size)."""
+    past = k.size(-2) - q.size(-2)
+    scale = 1 / math.sqrt(q.size(-1))
+    positions = torch.arange(k.size(-2), device=q.device)
+    outputs = []
+
+    for i in range(0, q.size(-2), tile_size):
+        queries = q[:, :, i:i + tile_size]
+        start = past + i  # absolute position of the first query
+        stop = start + queries.size(-2)
+        rows = positions[start:stop, None]
+
+        # Each query keeps one maximum, one denominator and one vector numerator.
+        row_max = torch.full_like(queries[..., :1], -torch.inf)
+        denominator = torch.zeros_like(row_max)
+        numerator = torch.zeros_like(queries)
+
+        for j in range(0, stop, tile_size):
+            end = min(j + tile_size, stop)
+            keys = k[:, :, j:end]
+            values = v[:, :, j:end]
+            scores = (queries @ keys.transpose(-2, -1)) * scale
+            scores = scores.masked_fill(positions[j:end] > rows, -torch.inf)
+
+            # Online softmax: express old and new terms relative to the same maximum.
+            new_max = torch.maximum(row_max, scores.amax(dim=-1, keepdim=True))
+            rescale = torch.exp(row_max - new_max)
+            weights = torch.exp(scores - new_max)
+
+            denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
+            numerator = rescale * numerator + (dropout(weights) @ values)
+            row_max = new_max
+
+        outputs.append(numerator / denominator)
+
+    return torch.cat(outputs, dim=-2)
+
+
 class CausalSelfAttention(nn.Module):
     """
     A vanilla multi-head masked self-attention layer with a projection at the end.
@@ -46,6 +85,7 @@ class CausalSelfAttention(nn.Module):
         # causal mask to ensure that attention is only applied to the left in the input sequence
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                      .view(1, 1, config.block_size, config.block_size))
+        self.flash_tile_size = config.flash_tile_size
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
@@ -62,14 +102,17 @@ class CausalSelfAttention(nn.Module):
         if cache is not None:
             k, v = cache.update(layer_idx, k, v)
 
-        att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
-        if T > 1:
-            # New queries correspond to the last T rows of the causal mask.
-            end = k.size(-2)
-            att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_dropout(att)
-        y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
+        end = k.size(-2)
+        if self.flash_tile_size:
+            y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout)
+        else:
+            att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
+            if T > 1:
+                # New queries correspond to the last T rows of the causal mask.
+                att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
@@ -112,6 +155,7 @@ class GPT(nn.Module):
         # these options must be filled in externally
         C.vocab_size = None
         C.block_size = None
+        C.flash_tile_size = 0  # positive values select the educational implementation
         # dropout hyperparameters
         C.embd_pdrop = 0.1
         C.resid_pdrop = 0.1
@@ -302,7 +346,8 @@ class GPT(nn.Module):
 
         Prefill the cache with the prompt, then decode one token at a time.
         """
-         for _ in range(max_new_tokens):
+        self.reset_cache()
+        for _ in range(max_new_tokens):
             # Sliding the window changes absolute positions, so rebuild its K/V.
             if len(self._cache) == self.block_size:
                 self.reset_cache()
