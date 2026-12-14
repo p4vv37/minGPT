@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from mingpt.utils import CfgNode as CN
+from mingpt.utils import CfgNode as CN, DynamicCache
 
 # -----------------------------------------------------------------------------
 
@@ -49,7 +49,7 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
-    def forward(self, x):
+    def forward(self, x, cache=None, layer_idx=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -58,12 +58,18 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+        # Only new tokens need queries. Keys and values cover the full prefix.
+        if cache is not None:
+            k, v = cache.update(layer_idx, k, v)
+
+        att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
+        if T > 1:
+            # New queries correspond to the last T rows of the causal mask.
+            end = k.size(-2)
+            att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
         att = F.softmax(att, dim=-1)
         att = self.attn_dropout(att)
-        y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+        y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
@@ -87,8 +93,8 @@ class Block(nn.Module):
         m = self.mlp
         self.mlpf = lambda x: m.dropout(m.c_proj(m.act(m.c_fc(x)))) # MLP forward
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, cache=None, layer_idx=None):
+        x = x + self.attn(self.ln_1(x), cache, layer_idx)
         x = x + self.mlpf(self.ln_2(x))
         return x
 
@@ -149,6 +155,8 @@ class GPT(nn.Module):
             ln_f = nn.LayerNorm(config.n_embd),
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+
+        self.reset_cache()
 
         # init all weights, and apply a special scaled init to the residual projections, per GPT-2 paper
         self.apply(self._init_weights)
@@ -257,18 +265,24 @@ class GPT(nn.Module):
         optimizer = torch.optim.AdamW(optim_groups, lr=train_config.learning_rate, betas=train_config.betas)
         return optimizer
 
-    def forward(self, idx, targets=None):
-        device = idx.device
-        b, t = idx.size()
-        assert t <= self.block_size, f"Cannot forward sequence of length {t}, block size is only {self.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device).unsqueeze(0) # shape (1, t)
+    def reset_cache(self):
+        self._cache = DynamicCache(len(self.transformer.h))
+
+    def forward(self, idx, targets=None, use_cache=False):
+        """With use_cache=True, pass only new tokens and call reset_cache() between sequences."""
+        cache = self._cache if use_cache else None
+        start = len(cache) if cache is not None else 0
+        end = start + idx.size(1)
+        if end > self.block_size:
+            raise ValueError(f"Context length {end} exceeds block size {self.block_size}")
+        pos = torch.arange(start, end, device=idx.device).unsqueeze(0)
 
         # forward the GPT model itself
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
         pos_emb = self.transformer.wpe(pos) # position embeddings of shape (1, t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
-        for block in self.transformer.h:
-            x = block(x)
+        for i, block in enumerate(self.transformer.h):
+            x = block(x, cache, i)
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
 
@@ -285,13 +299,15 @@ class GPT(nn.Module):
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
+
+        Prefill the cache with the prompt, then decode one token at a time.
         """
-        for _ in range(max_new_tokens):
-            # if the sequence context is growing too long we must crop it at block_size
-            idx_cond = idx if idx.size(1) <= self.block_size else idx[:, -self.block_size:]
-            # forward the model to get the logits for the index in the sequence
-            logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
+         for _ in range(max_new_tokens):
+            # Sliding the window changes absolute positions, so rebuild its K/V.
+            if len(self._cache) == self.block_size:
+                self.reset_cache()
+            tokens = idx[:, -1:] if len(self._cache) else idx[:, -self.block_size:]
+            logits, _ = self(tokens, use_cache=True)
             logits = logits[:, -1, :] / temperature
             # optionally crop the logits to only the top k options
             if top_k is not None:
@@ -304,7 +320,8 @@ class GPT(nn.Module):
                 idx_next = torch.multinomial(probs, num_samples=1)
             else:
                 _, idx_next = torch.topk(probs, k=1, dim=-1)
-            # append sampled index to the running sequence and continue
+
             idx = torch.cat((idx, idx_next), dim=1)
 
+        self.reset_cache()
         return idx

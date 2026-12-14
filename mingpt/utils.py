@@ -10,6 +10,32 @@ import torch
 
 # -----------------------------------------------------------------------------
 
+class DynamicCache:
+    """One (key, value) pair per layer, each shaped (batch, heads, tokens, head_size)."""
+
+    def __init__(self, num_layers):
+        # cache is lazily filled: cache[i] is None until layer i runs for the first time
+        self._cache = [None] * num_layers
+
+    def __len__(self):
+        """ number of tokens seen so far (0 before the first forward call) """
+        return 0 if self._cache[0] is None else self._cache[0][0].size(-2)
+
+    def __getitem__(self, layer_idx):
+        return self._cache[layer_idx]
+
+    def update(self, layer_idx, key, value):
+        """Append new tokens along the sequence dimension and return the full prefix."""
+        past = self._cache[layer_idx]
+        if past is not None:
+            past_key, past_value = past
+            key = torch.cat([past_key, key], dim=-2)      # (B, nh, T_past+T_new, hs)
+            value = torch.cat([past_value, value], dim=-2)
+        self._cache[layer_idx] = (key, value)
+        return key, value
+
+# -----------------------------------------------------------------------------
+
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
