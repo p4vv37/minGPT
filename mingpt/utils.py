@@ -111,6 +111,17 @@ class PagedCache:
             values[layer, :, offset] = value[:, t]
             self.lengths[seq][layer] += 1
 
+    def iter_pages(self, seq, layer):
+        """Yield views of valid tokens only, including a partially filled last page."""
+        remaining = self.lengths[seq][layer]
+        for page_id in self.page_table[seq]:
+            keys, values = self.pages[page_id]
+            count = min(remaining, self.page_size)
+            yield keys[layer, :, :count], values[layer, :, :count]
+            remaining -= count
+            if remaining == 0:
+                break
+
     def __getitem__(self, layer):
         # Gather pages in logical order for ordinary attention.
         def gather(seq, kv):

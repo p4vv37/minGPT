@@ -28,13 +28,31 @@ class NewGELU(nn.Module):
 
 def flash_attention(q, k, v, tile_size, dropout):
     """Educational causal FlashAttention forward. Shapes: (batch, heads, tokens, head_size)."""
-    past = k.size(-2) - q.size(-2)
+    # split returns views. Paged attention supplies the same pairs from physical pages.
+    blocks = list(zip(k.split(tile_size, dim=-2), v.split(tile_size, dim=-2)))
+    return online_attention(q, blocks, k.size(-2), tile_size, dropout)
+
+
+def paged_attention(q, k, v, cache, layer, tile_size, dropout):
+    """Each sequence has its own page table. Stack only the final outputs."""
+    outputs = []
+    for seq in range(q.size(0)):
+        cache.append(seq, layer, k[seq], v[seq])
+        blocks = list(cache.iter_pages(seq, layer))
+        length = cache.lengths[seq][layer]
+        outputs.append(online_attention(q[seq], blocks, length, tile_size, dropout))
+    return torch.stack(outputs)
+
+
+def online_attention(q, blocks, length, tile_size, dropout):
+    """Stream K/V blocks in logical order for each tile of queries."""
+    past = length - q.size(-2)
     scale = 1 / math.sqrt(q.size(-1))
-    positions = torch.arange(k.size(-2), device=q.device)
+    positions = torch.arange(length, device=q.device)
     outputs = []
 
     for i in range(0, q.size(-2), tile_size):
-        queries = q[:, :, i:i + tile_size]
+        queries = q[..., i:i + tile_size, :]
         start = past + i  # absolute position of the first query
         stop = start + queries.size(-2)
         rows = positions[start:stop, None]
@@ -44,10 +62,11 @@ def flash_attention(q, k, v, tile_size, dropout):
         denominator = torch.zeros_like(row_max)
         numerator = torch.zeros_like(queries)
 
-        for j in range(0, stop, tile_size):
-            end = min(j + tile_size, stop)
-            keys = k[:, :, j:end]
-            values = v[:, :, j:end]
+        j = 0  # logical token position, independent of physical page IDs
+        for keys, values in blocks:
+            if j >= stop:
+                break
+            end = j + keys.size(-2)
             scores = (queries @ keys.transpose(-2, -1)) * scale
             scores = scores.masked_fill(positions[j:end] > rows, -torch.inf)
 
@@ -59,6 +78,7 @@ def flash_attention(q, k, v, tile_size, dropout):
             denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
             numerator = rescale * numerator + (dropout(weights) @ values)
             row_max = new_max
+            j = end
 
         outputs.append(numerator / denominator)
 
@@ -98,21 +118,24 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
-        # Only new tokens need queries. Keys and values cover the full prefix.
-        if cache is not None:
-            k, v = cache.update(layer_idx, k, v)
-
-        end = k.size(-2)
-        if self.flash_tile_size:
-            y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout)
+        if isinstance(cache, PagedCache) and self.flash_tile_size:
+            y = paged_attention(q, k, v, cache, layer_idx, self.flash_tile_size, self.attn_dropout)
         else:
-            att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
-            if T > 1:
-                # New queries correspond to the last T rows of the causal mask.
-                att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
-            att = F.softmax(att, dim=-1)
-            att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
+            # Only new tokens need queries. Keys and values cover the full prefix.
+            if cache is not None:
+                k, v = cache.update(layer_idx, k, v)
+
+            end = k.size(-2)
+            if self.flash_tile_size:
+                y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout)
+            else:
+                att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
+                if T > 1:
+                    # New queries correspond to the last T rows of the causal mask.
+                    att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
+                att = F.softmax(att, dim=-1)
+                att = self.attn_dropout(att)
+                y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
