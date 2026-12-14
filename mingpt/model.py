@@ -56,25 +56,25 @@ def grouped_matmul(x, kv):
     return result.reshape(*x.shape[:-3], heads, tokens, kv.size(-1))
 
 
-def flash_attention(q, k, v, tile_size, dropout):
+def flash_attention(q, k, v, tile_size, dropout, window=0):
     """Educational causal FlashAttention forward. Shapes: (batch, heads, tokens, head_size)."""
     # split returns views. Paged attention supplies the same pairs from physical pages.
     blocks = list(zip(k.split(tile_size, dim=-2), v.split(tile_size, dim=-2)))
-    return online_attention(q, blocks, k.size(-2), tile_size, dropout)
+    return online_attention(q, blocks, k.size(-2), tile_size, dropout, window)
 
 
-def paged_attention(q, k, v, cache, layer, tile_size, dropout):
+def paged_attention(q, k, v, cache, layer, tile_size, dropout, window=0):
     """Each sequence has its own page table. Stack only the final outputs."""
     outputs = []
     for seq in range(q.size(0)):
         cache.append(seq, layer, k[seq], v[seq])
         blocks = list(cache.iter_pages(seq, layer))
         length = cache.lengths[seq][layer]
-        outputs.append(online_attention(q[seq], blocks, length, tile_size, dropout))
+        outputs.append(online_attention(q[seq], blocks, length, tile_size, dropout, window))
     return torch.stack(outputs)
 
 
-def online_attention(q, blocks, length, tile_size, dropout):
+def online_attention(q, blocks, length, tile_size, dropout, window=0):
     """Stream K/V blocks in logical order for each tile of queries."""
     past = length - q.size(-2)
     scale = 1 / math.sqrt(q.size(-1))
@@ -92,23 +92,29 @@ def online_attention(q, blocks, length, tile_size, dropout):
         denominator = torch.zeros_like(row_max)
         numerator = torch.zeros_like(queries)
 
-        j = 0  # logical token position, independent of physical page IDs
-        for keys, values in blocks:
-            if j >= stop:
-                break
-            end = j + keys.size(-2)
+        # Skip entire KV blocks outside the union of these queries' windows.
+        first = max(0, start - window + 1) if window else 0
+        block_size = blocks[0][0].size(-2)  # only the last block can be shorter
+        for block in range(first // block_size, (stop - 1) // block_size + 1):
+            keys, values = blocks[block]
+            j = block * block_size
+            cols = positions[j:j + keys.size(-2)]
             scores = grouped_matmul(queries, keys.transpose(-2, -1)) * scale
-            scores = scores.masked_fill(positions[j:end] > rows, -torch.inf)
+            scores = scores.masked_fill(cols > rows, -torch.inf)
+            if window:
+                scores = scores.masked_fill(cols <= rows - window, -torch.inf)
 
             # Online softmax: express old and new terms relative to the same maximum.
             new_max = torch.maximum(row_max, scores.amax(dim=-1, keepdim=True))
+            if window:
+                # A later query may see no keys yet. Avoid exp(-inf - -inf).
+                new_max = new_max.clamp_min(torch.finfo(scores.dtype).min)
             rescale = torch.exp(row_max - new_max)
             weights = torch.exp(scores - new_max)
 
             denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
             numerator = rescale * numerator + grouped_matmul(dropout(weights), values)
             row_max = new_max
-            j = end
 
         outputs.append(numerator / denominator)
 
@@ -140,7 +146,11 @@ class CausalSelfAttention(nn.Module):
         # causal mask to ensure that attention is only applied to the left in the input sequence
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                      .view(1, 1, config.block_size, config.block_size))
-        self.flash_tile_size = config.flash_tile_size
+        self.window = config.window_size
+        if self.window < 0:
+            raise ValueError("window_size must be non-negative")
+        # A local window always uses the blockwise path.
+        self.flash_tile_size = config.flash_tile_size or self.window
 
     def forward(self, x, cache=None, layer_idx=None, rope=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
@@ -156,7 +166,7 @@ class CausalSelfAttention(nn.Module):
             k = apply_rope(k, *rope)
 
         if isinstance(cache, PagedCache) and self.flash_tile_size:
-            y = paged_attention(q, k, v, cache, layer_idx, self.flash_tile_size, self.attn_dropout)
+            y = paged_attention(q, k, v, cache, layer_idx, self.flash_tile_size, self.attn_dropout, self.window)
         else:
             # Only new tokens need queries. Keys and values cover the full prefix.
             if cache is not None:
@@ -164,7 +174,7 @@ class CausalSelfAttention(nn.Module):
 
             end = k.size(-2)
             if self.flash_tile_size:
-                y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout)
+                y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout, self.window)
             else:
                 att = grouped_matmul(q, k.transpose(-2, -1)) / math.sqrt(k.size(-1))
                 if T > 1:
@@ -220,6 +230,7 @@ class GPT(nn.Module):
         C.static_cache = True
         C.prefix_cache = False
         C.page_size = 0  # positive values select PagedCache
+        C.window_size = 0  # 0 = full context, otherwise includes the current token
         C.flash_tile_size = 0  # positive values select the educational implementation
         # dropout hyperparameters
         C.embd_pdrop = 0.1
