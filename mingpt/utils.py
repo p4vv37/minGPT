@@ -36,6 +36,41 @@ class DynamicCache:
 
 # -----------------------------------------------------------------------------
 
+class StaticCache:
+    """Preallocate K/V once per layer on first use. Only the filled prefix is visible."""
+
+    def __init__(self, num_layers, capacity):
+        self.capacity = capacity
+        self.buffers = [None] * num_layers
+        self.lengths = [0] * num_layers
+
+    def __len__(self):
+        return self.lengths[0]
+
+    def __getitem__(self, layer_idx):
+        key, value = self.buffers[layer_idx]
+        end = self.lengths[layer_idx]
+        return key[:, :, :end], value[:, :, :end]
+
+    def update(self, layer_idx, key, value):
+        batch, heads, tokens, head_size = key.shape
+        start = self.lengths[layer_idx]
+        end = start + tokens
+        if end > self.capacity:
+            raise ValueError("KV cache capacity exceeded")
+
+        if self.buffers[layer_idx] is None:
+            shape = (batch, heads, self.capacity, head_size)
+            self.buffers[layer_idx] = (key.new_empty(shape), value.new_empty(shape))
+
+        keys, values = self.buffers[layer_idx]
+        keys[:, :, start:end] = key
+        values[:, :, start:end] = value
+        self.lengths[layer_idx] = end
+        return self[layer_idx]
+
+# -----------------------------------------------------------------------------
+
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)

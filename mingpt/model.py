@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from mingpt.utils import CfgNode as CN, DynamicCache
+from mingpt.utils import CfgNode as CN, DynamicCache, StaticCache
 
 # -----------------------------------------------------------------------------
 
@@ -155,6 +155,7 @@ class GPT(nn.Module):
         # these options must be filled in externally
         C.vocab_size = None
         C.block_size = None
+        C.static_cache = True
         C.flash_tile_size = 0  # positive values select the educational implementation
         # dropout hyperparameters
         C.embd_pdrop = 0.1
@@ -167,6 +168,7 @@ class GPT(nn.Module):
         assert config.vocab_size is not None
         assert config.block_size is not None
         self.block_size = config.block_size
+        self.static_cache = config.static_cache
 
         type_given = config.model_type is not None
         params_given = all([config.n_layer is not None, config.n_head is not None, config.n_embd is not None])
@@ -310,7 +312,8 @@ class GPT(nn.Module):
         return optimizer
 
     def reset_cache(self):
-        self._cache = DynamicCache(len(self.transformer.h))
+        layers = len(self.transformer.h)
+        self._cache = StaticCache(layers, self.block_size) if self.static_cache else DynamicCache(layers)
 
     def forward(self, idx, targets=None, use_cache=False):
         """With use_cache=True, pass only new tokens and call reset_cache() between sequences."""
