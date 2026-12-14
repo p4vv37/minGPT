@@ -44,6 +44,18 @@ def apply_rope(x, cos, sin):
     return torch.stack((rotated_a, rotated_b), dim=-1).flatten(-2).to(x.dtype)
 
 
+def grouped_matmul(x, kv):
+    """Multiply adjacent groups of query heads by their shared K or V matrix."""
+    heads, tokens, dim = x.shape[-3:]
+    kv_heads = kv.size(-3)
+    if heads == kv_heads:
+        return x @ kv
+    # Fold the group into the rows of each matrix, keeping K/V compact.
+    grouped = x.reshape(*x.shape[:-3], kv_heads, (heads // kv_heads) * tokens, dim)
+    result = grouped @ kv
+    return result.reshape(*x.shape[:-3], heads, tokens, kv.size(-1))
+
+
 def flash_attention(q, k, v, tile_size, dropout):
     """Educational causal FlashAttention forward. Shapes: (batch, heads, tokens, head_size)."""
     # split returns views. Paged attention supplies the same pairs from physical pages.
@@ -85,7 +97,7 @@ def online_attention(q, blocks, length, tile_size, dropout):
             if j >= stop:
                 break
             end = j + keys.size(-2)
-            scores = (queries @ keys.transpose(-2, -1)) * scale
+            scores = grouped_matmul(queries, keys.transpose(-2, -1)) * scale
             scores = scores.masked_fill(positions[j:end] > rows, -torch.inf)
 
             # Online softmax: express old and new terms relative to the same maximum.
@@ -94,7 +106,7 @@ def online_attention(q, blocks, length, tile_size, dropout):
             weights = torch.exp(scores - new_max)
 
             denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
-            numerator = rescale * numerator + (dropout(weights) @ values)
+            numerator = rescale * numerator + grouped_matmul(dropout(weights), values)
             row_max = new_max
             j = end
 
@@ -113,8 +125,13 @@ class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
         assert config.n_embd % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_head if config.n_kv_head is None else config.n_kv_head
+        if self.n_kv_head < 1 or self.n_head % self.n_kv_head:
+            raise ValueError("n_kv_head must be a positive divisor of n_head")
+        self.head_size = config.n_embd // self.n_head
+        self.kv_size = self.n_kv_head * self.head_size
+        self.c_attn = nn.Linear(config.n_embd, config.n_embd + 2 * self.kv_size)
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
         # regularization
@@ -124,17 +141,14 @@ class CausalSelfAttention(nn.Module):
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                      .view(1, 1, config.block_size, config.block_size))
         self.flash_tile_size = config.flash_tile_size
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
 
     def forward(self, x, cache=None, layer_idx=None, rope=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        q, k ,v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+        q, k, v = self.c_attn(x).split([C, self.kv_size, self.kv_size], dim=-1)
+        q = q.view(B, T, self.n_head, self.head_size).transpose(1, 2)
+        k = k.view(B, T, self.n_kv_head, self.head_size).transpose(1, 2)
+        v = v.view(B, T, self.n_kv_head, self.head_size).transpose(1, 2)
 
         # Rotate only new queries and keys. Cached keys are already rotated.
         if rope is not None:
@@ -152,13 +166,13 @@ class CausalSelfAttention(nn.Module):
             if self.flash_tile_size:
                 y = flash_attention(q, k, v, self.flash_tile_size, self.attn_dropout)
             else:
-                att = (q @ k.transpose(-2, -1)) / math.sqrt(k.size(-1))
+                att = grouped_matmul(q, k.transpose(-2, -1)) / math.sqrt(k.size(-1))
                 if T > 1:
                     # New queries correspond to the last T rows of the causal mask.
                     att = att.masked_fill(self.bias[:, :, end-T:end, :end] == 0, float('-inf'))
                 att = F.softmax(att, dim=-1)
                 att = self.attn_dropout(att)
-                y = att @ v # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
+                y = grouped_matmul(att, v) # (B, nh, T_new, T_full) x (B, nh, T_full, hs) -> (B, nh, T_new, hs)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
@@ -197,6 +211,7 @@ class GPT(nn.Module):
         C.model_type = 'gpt'
         C.n_layer = None
         C.n_head = None
+        C.n_kv_head = None  # None = MHA, 1 = MQA, other divisors = GQA
         C.n_embd =  None
         # these options must be filled in externally
         C.vocab_size = None
