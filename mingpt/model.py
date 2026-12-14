@@ -26,6 +26,24 @@ class NewGELU(nn.Module):
     def forward(self, x):
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
+def rope_angles(positions, head_size):
+    """One rotation frequency per adjacent pair of coordinates."""
+    if head_size % 2:
+        raise ValueError("RoPE requires an even head size")
+    pairs = torch.arange(0, head_size, 2, device=positions.device)
+    frequencies = 10000.0 ** (-pairs / head_size)
+    angles = positions[:, None] * frequencies
+    return angles.cos(), angles.sin()
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each (a, b) pair independently, preserving its length."""
+    a, b = x[..., 0::2], x[..., 1::2]
+    rotated_a = a * cos - b * sin
+    rotated_b = a * sin + b * cos
+    return torch.stack((rotated_a, rotated_b), dim=-1).flatten(-2).to(x.dtype)
+
+
 def flash_attention(q, k, v, tile_size, dropout):
     """Educational causal FlashAttention forward. Shapes: (batch, heads, tokens, head_size)."""
     # split returns views. Paged attention supplies the same pairs from physical pages.
@@ -109,7 +127,7 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
-    def forward(self, x, cache=None, layer_idx=None):
+    def forward(self, x, cache=None, layer_idx=None, rope=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -117,6 +135,11 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+
+        # Rotate only new queries and keys. Cached keys are already rotated.
+        if rope is not None:
+            q = apply_rope(q, *rope)
+            k = apply_rope(k, *rope)
 
         if isinstance(cache, PagedCache) and self.flash_tile_size:
             y = paged_attention(q, k, v, cache, layer_idx, self.flash_tile_size, self.attn_dropout)
@@ -159,8 +182,8 @@ class Block(nn.Module):
         m = self.mlp
         self.mlpf = lambda x: m.dropout(m.c_proj(m.act(m.c_fc(x)))) # MLP forward
 
-    def forward(self, x, cache=None, layer_idx=None):
-        x = x + self.attn(self.ln_1(x), cache, layer_idx)
+    def forward(self, x, cache=None, layer_idx=None, rope=None):
+        x = x + self.attn(self.ln_1(x), cache, layer_idx, rope)
         x = x + self.mlpf(self.ln_2(x))
         return x
 
@@ -178,6 +201,7 @@ class GPT(nn.Module):
         # these options must be filled in externally
         C.vocab_size = None
         C.block_size = None
+        C.rope = False
         C.static_cache = True
         C.prefix_cache = False
         C.page_size = 0  # positive values select PagedCache
@@ -220,9 +244,10 @@ class GPT(nn.Module):
                 'gpt-nano':     dict(n_layer=3, n_head=3, n_embd=48),
             }[config.model_type])
 
+        self.head_size = config.n_embd // config.n_head
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
-            wpe = nn.Embedding(config.block_size, config.n_embd),
+            wpe = None if config.rope else nn.Embedding(config.block_size, config.n_embd),
             drop = nn.Dropout(config.embd_pdrop),
             h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
             ln_f = nn.LayerNorm(config.n_embd),
@@ -359,14 +384,16 @@ class GPT(nn.Module):
         end = start + idx.size(1)
         if end > self.block_size:
             raise ValueError(f"Context length {end} exceeds block size {self.block_size}")
-        pos = torch.arange(start, end, device=idx.device).unsqueeze(0)
-
-        # forward the GPT model itself
-        tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
-        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (1, t, n_embd)
-        x = self.transformer.drop(tok_emb + pos_emb)
+        pos = torch.arange(start, end, device=idx.device)
+        x = self.transformer.wte(idx)
+        rope = None
+        if self.transformer.wpe is None:
+            rope = rope_angles(pos, self.head_size)  # shared across all layers
+        else:
+            x = x + self.transformer.wpe(pos)
+        x = self.transformer.drop(x)
         for i, block in enumerate(self.transformer.h):
-            x = block(x, cache, i)
+            x = block(x, cache, i, rope)
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
 
