@@ -80,6 +80,8 @@ class PagedCache:
         self.pages = []
         self.free_pages = []
         self.page_table = {}
+        self.prefixes = {}  # (previous page ID, token IDs) -> physical page ID
+        self.refs = []      # one reference per sequence and one per indexed page
         self.lengths = {}
 
     def __len__(self):
@@ -87,8 +89,41 @@ class PagedCache:
         return next(iter(self.lengths.values()))[0] if self.lengths else 0
 
     def free(self, seq):
-        self.free_pages.extend(self.page_table.pop(seq))
+        for page_id in self.page_table.pop(seq):
+            self.refs[page_id] -= 1
+            if self.refs[page_id] == 0:
+                self.free_pages.append(page_id)
         del self.lengths[seq]
+
+    def reuse_prefix(self, seq, tokens):
+        """Attach complete pages, leaving at least one token to compute logits."""
+        table = []
+        previous = None
+        for end in range(self.page_size, len(tokens), self.page_size):
+            block = tuple(tokens[end-self.page_size:end])
+            page = self.prefixes.get((previous, block))
+            if page is None:
+                break
+            self.refs[page] += 1
+            table.append(page)
+            previous = page
+
+        self.page_table[seq] = table
+        reused = len(table) * self.page_size
+        self.lengths[seq] = [reused] * self.num_layers
+        return reused
+
+    def remember_prefix(self, seq, tokens):
+        """Index only full prompt pages after all layers have written their K/V."""
+        previous = None
+        for end in range(self.page_size, len(tokens) + 1, self.page_size):
+            block = tuple(tokens[end-self.page_size:end])
+            key = (previous, block)
+            if key not in self.prefixes:
+                page = self.page_table[seq][end // self.page_size - 1]
+                self.prefixes[key] = page
+                self.refs[page] += 1
+            previous = self.prefixes[key]
 
     def append(self, seq, layer, key, value):
         # A single sequence has shape (heads, tokens, head_size).
@@ -104,7 +139,9 @@ class PagedCache:
                     shape = (self.num_layers, heads, self.page_size, dim)
                     self.pages.append((key.new_empty(shape), value.new_empty(shape)))
                     self.free_pages.append(len(self.pages) - 1)
+                    self.refs.append(0)
                 table.append(self.free_pages.pop())
+                self.refs[table[-1]] += 1
 
             keys, values = self.pages[table[page]]
             keys[layer, :, offset] = key[:, t]

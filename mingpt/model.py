@@ -179,6 +179,7 @@ class GPT(nn.Module):
         C.vocab_size = None
         C.block_size = None
         C.static_cache = True
+        C.prefix_cache = False
         C.page_size = 0  # positive values select PagedCache
         C.flash_tile_size = 0  # positive values select the educational implementation
         # dropout hyperparameters
@@ -194,6 +195,7 @@ class GPT(nn.Module):
         self.block_size = config.block_size
         self.static_cache = config.static_cache
         self.page_size = config.page_size
+        self.prefix_cache = config.prefix_cache
 
         type_given = config.model_type is not None
         params_given = all([config.n_layer is not None, config.n_head is not None, config.n_embd is not None])
@@ -336,6 +338,11 @@ class GPT(nn.Module):
         optimizer = torch.optim.AdamW(optim_groups, lr=train_config.learning_rate, betas=train_config.betas)
         return optimizer
 
+    def train(self, mode=True):
+        if mode and self.prefix_cache:
+            self.reset_cache()  # K/V become stale when training changes the weights
+        return super().train(mode)
+
     def reset_cache(self):
         layers = len(self.transformer.h)
         if self.page_size:
@@ -379,13 +386,20 @@ class GPT(nn.Module):
 
         Prefill the cache with the prompt, then decode one token at a time.
         """
-        self.reset_cache()
-        for _ in range(max_new_tokens):
-            # Sliding the window changes absolute positions, so rebuild its K/V.
-            if len(self._cache) == self.block_size:
-                self.reset_cache()
-            tokens = idx[:, -1:] if len(self._cache) else idx[:, -self.block_size:]
+        # Prefix reuse is opt-in for single requests with fixed model weights.
+        reuse = self.prefix_cache and self.page_size and not self.training and idx.size(0) == 1
+        if not reuse or len(self._cache):
+            self.reset_cache()
+        tokens = idx[:, -self.block_size:]
+        if reuse and max_new_tokens > 0:
+            prompt = tokens[0].tolist()
+            skipped = self._cache.reuse_prefix(0, prompt)
+            tokens = tokens[:, skipped:]
+
+        for step in range(max_new_tokens):
             logits, _ = self(tokens, use_cache=True)
+            if reuse and step == 0:
+                self._cache.remember_prefix(0, prompt)
             logits = logits[:, -1, :] / temperature
             # optionally crop the logits to only the top k options
             if top_k is not None:
@@ -401,5 +415,18 @@ class GPT(nn.Module):
 
             idx = torch.cat((idx, idx_next), dim=1)
 
-        self.reset_cache()
+            tokens = idx_next
+            if len(self._cache) == self.block_size:
+                # Sliding the window changes absolute positions.
+                if reuse:
+                    self._cache.free(0)
+                else:
+                    self.reset_cache()
+                tokens = idx[:, -self.block_size:]
+
+        if reuse:
+            if 0 in self._cache.page_table:
+                self._cache.free(0)
+        else:
+            self.reset_cache()
         return idx
