@@ -7,9 +7,73 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | Step | Technique | What changes | Commit | Diff |
 | --- | --- | --- | --- | --- |
 | 00 | [Baseline](#step-00---baseline) | Measure training and generation on Tiny Shakespeare | [`b33be9e`](https://github.com/p4vv37/minGPT/commit/b33be9e7af0b39ddf4421826e1d2a508238cf158) | [View changes](https://github.com/p4vv37/minGPT/compare/63a5b4991565e867bd4ad8f8407e3056d1e9916f...b33be9e7af0b39ddf4421826e1d2a508238cf158) |
-| 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | Current | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...main) |
+| 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | [`af19a7c`](https://github.com/p4vv37/minGPT/commit/af19a7c36da679e15e1a89635de26ff214eefd8f) | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...af19a7c36da679e15e1a89635de26ff214eefd8f) |
+| 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | Current | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation)
+
+## Step 02a - Tiled attention with online softmax
+
+**How can attention process a row in blocks if softmax needs the whole row?**
+
+Each row of the score matrix $S$ compares one query with every key.
+For a query $q$, the score for key $k_j$ is their scaled dot product.
+
+$$
+S = \frac{QK^\top}{\sqrt{d_k}},
+\qquad s_j = \frac{q \cdot k_j}{\sqrt{d_k}}
+$$
+
+Softmax turns the scores for all visible keys into weights that sum to 1.
+Even the weight of the **first** key depends on the **last** score through
+the shared denominator.
+
+$$
+p_j = \frac{e^{s_j}}{\sum_i e^{s_i}}
+    = \frac{e^{s_j - m}}{\sum_i e^{s_i - m}},
+\qquad m = \max_i s_i
+$$
+
+Subtracting the row maximum keeps the largest exponential at 1. This avoids
+overflow. The common factor $e^{-m}$ cancels, so the weights stay the same.
+
+Attention uses those weights to average the value vectors. Writing the
+result as a single fraction shows what the code needs to accumulate.
+
+$$
+\mathrm{output} = \sum_j p_j v_j
+= \frac{\sum_j e^{s_j - m} v_j}{\sum_j e^{s_j - m}}
+$$
+
+For each query, [tiled_attention](mingpt/model.py#L49) keeps the running
+maximum `row_max` and the two sums in this fraction, `numerator` and
+`denominator`. If a new block raises the maximum, every earlier term
+changes by the same factor.
+
+$$
+e^{s_j - m_{\mathrm{new}}}
+= e^{s_j - m_{\mathrm{old}}} \times e^{m_{\mathrm{old}} - m_{\mathrm{new}}}
+$$
+
+The code multiplies both sums by that factor (`rescale`), adds the new
+block's contributions and moves on. After the last block,
+one division gives the output for the query.
+
+During prefill, step 01 builds a 1,536 × 1,536 score matrix per head.
+Step 02a only needs one 128 × 128 block of scores at a time.
+
+In the [generation benchmark](#greedy-generation), peak memory fell from
+304.21 to **225.46 MiB**. The trade-off is visible in TTFT, which rose from
+5.344 to 31.805 ms. This implementation demonstrates the algorithm in
+PyTorch. Its Python loops launch many small GPU operations that a fused
+FlashAttention kernel combines. [Single-token decode](mingpt/model.py#L103)
+still uses the step 01 calculation because it only needs one row of scores.
+
+**Papers**
+
+- [Online normalizer calculation for softmax](https://arxiv.org/pdf/1805.02867#page=3) (Milakov and Gimelshein, 2018) - Algorithm 3 shows how to update the maximum and denominator together.
+- [FlashAttention](https://arxiv.org/abs/2205.14135) (Dao et al., 2022) - Section 3 explains how tiling reduces data movement between GPU memory and on-chip storage.
+- [FlashAttention-2](https://arxiv.org/pdf/2307.08691#page=6) (Dao, 2023) - Algorithm 1 most closely matches this loop. Each query block accumulates a weighted sum and divides once at the end.
 
 ## Step 01 - Dynamic KV cache
 
@@ -23,8 +87,8 @@ First pass (prefill)     A B C D         A B C D
 Next pass (decode)               E       A B C D E
 ```
 
-[DynamicCache.update](mingpt/cache.py#L14) appends the new keys and values
-with `torch.cat`. The [attention layer](mingpt/model.py#L62) uses the last
+[DynamicCache.update](https://github.com/p4vv37/minGPT/blob/af19a7c36da679e15e1a89635de26ff214eefd8f/mingpt/cache.py#L14) appends the new keys and values
+with `torch.cat`. The [attention layer](https://github.com/p4vv37/minGPT/blob/af19a7c36da679e15e1a89635de26ff214eefd8f/mingpt/model.py#L62) uses the last
 rows of the causal mask when several new characters arrive together.
 
 ```python
@@ -83,7 +147,7 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-The full 512-character sample matches step 00 with the same weights and seed.
+Steps 00, 01 and 02a produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
@@ -95,9 +159,8 @@ python -m benchmarks.run --train
 python -m benchmarks.run --generate
 ```
 
-With a checkpoint from step 00, run just `python -m benchmarks.run --generate`.
-The same command benchmarks full-prefix generation at step 00 and cached
-generation at step 01.
+If you already have `benchmark-results/model.pt` from step 00, skip training
+and run only `python -m benchmarks.run --generate` for steps 01 and 02a.
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
@@ -117,7 +180,7 @@ to keep a separate run.
 | Hardware and software | RTX 4090, PyTorch 2.9.1, CUDA 12.8 |
 
 Peak memory is the maximum [tensor memory allocated by PyTorch](https://docs.pytorch.org/docs/stable/notes/cuda#memory-management)
-in each process. The six [causal masks](mingpt/model.py#L47) alone occupy 96 MiB
+in each process. The six [causal masks](mingpt/model.py#L44) alone occupy 96 MiB
 at this context length. Each layer stores a 2,048 × 2,048 matrix in FP32.
 
 ### Training
@@ -135,13 +198,36 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Step 01 reuses the step 00 checkpoint. Training still processes full sequences
-without caching.
+Steps 01 and 02a reuse the step 00 checkpoint for generation.
+
+#### Training step comparison
+
+Does tiling also save memory during training? In a separate check, both
+versions started from the same initialization and used the same fixed batch
+of 8 × 2,048 random tokens. Each update included a forward pass, backward
+pass, gradient clipping and an AdamW step. Times are averages over 20 updates
+after 5 warm-ups.
+
+| Step | Time per update (ms) | Peak MiB |
+| --- | ---: | ---: |
+| 01 Dynamic KV cache (cache off during training) | **219.66** | **10,697.05** |
+| 02a Tiled attention | 377.92 | 14,125.67 |
+
+Both versions train on complete sequences, so all token positions can be
+processed in parallel. The KV cache used to generate one token at a time
+stays off throughout training.
+
+During inference,
+each block's scores can be discarded after updating the running sums.
+During training, PyTorch autograd saves intermediate tensors from many
+blocks to compute gradients. [FlashAttention](https://arxiv.org/abs/2205.14135)
+saves memory by recomputing scores and softmax probabilities from Q and K
+during the backward pass.
 
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L296)
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L330)
 makes 512 forward passes. The baseline processes 917,248 input positions
 across those passes. Caching reduces that to 1,536 prompt positions plus 511
 single-token inputs. The last prediction never goes back into the model.
@@ -149,10 +235,11 @@ single-token inputs. The last prediction never goes back into the model.
 | Step | TTFT (ms) | TPOT (ms) | Tokens/s | P95 (ms) | Peak MiB | KV cache MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 00 Baseline | **5.300** | 7.797 | 128.33 | 4,007.92 | 366.84 | **0** |
-| 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | **304.21** | 35.98 |
+| 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | 304.21 | 35.98 |
+| 02a Tiled attention | 31.805 | 0.889 | 1,053.12 | 507.92 | **225.46** | 35.98 |
 
 **Bold** marks the best measured value in each column. The TTFT difference
-was within run-to-run variation.
+between steps 00 and 01 was within run-to-run variation.
 
 TTFT and full generation benchmarks use a batch size of 1 and 5 warm-up runs each.
 The median duration of 20 full 512-token runs is saved as `median_ms` in `generate.json`.

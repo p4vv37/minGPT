@@ -28,11 +28,7 @@ class NewGELU(nn.Module):
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 class CausalSelfAttention(nn.Module):
-    """
-    A vanilla multi-head masked self-attention layer with a projection at the end.
-    It is possible to use torch.nn.MultiheadAttention here but I am including an
-    explicit implementation here to show that there is nothing too scary here.
-    """
+    """Multi-head masked self-attention with tiled online softmax."""
 
     def __init__(self, config):
         super().__init__()
@@ -50,6 +46,47 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
+    def tiled_attention(self, q, k, v, tile_size=128):
+        """Compute attention one block of queries and keys at a time."""
+        # Queries may start after a previously cached prefix.
+        past_len = k.size(-2) - q.size(-2)
+        scale = 1.0 / math.sqrt(q.size(-1))
+        outputs = []
+
+        for i in range(0, q.size(-2), tile_size):
+            queries = q[:, :, i:i + tile_size]
+            start = past_len + i  # Absolute position of the first query in this block.
+            stop = start + queries.size(-2)
+
+            # Each query keeps two scalars and one weighted sum of value vectors.
+            row_max = torch.full_like(queries[..., :1], -torch.inf)
+            denominator = torch.zeros_like(row_max)
+            numerator = torch.zeros_like(queries)
+
+            # Keys beyond this block's last query are in the future for every row.
+            for j in range(0, stop, tile_size):
+                end = min(j + tile_size, stop)
+                keys = k[:, :, j:end]
+                values = v[:, :, j:end]
+                scores = (queries @ keys.transpose(-2, -1)) * scale
+                # Only blocks that extend past the first query need a causal mask.
+                if end - 1 > start:
+                    mask = self.bias[:, :, start:stop, j:end]
+                    scores = scores.masked_fill(mask == 0, -torch.inf)
+
+                # If the maximum grows, rescale both running sums to the new maximum.
+                new_max = torch.maximum(row_max, scores.amax(dim=-1, keepdim=True))
+                rescale = torch.exp(row_max - new_max)
+                weights = torch.exp(scores - new_max)
+                # Apply dropout only to the numerator to match dropout(softmax(scores)) @ V.
+                numerator = rescale * numerator + (self.attn_dropout(weights) @ values)
+                denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
+                row_max = new_max
+
+            outputs.append(numerator / denominator)
+
+        return torch.cat(outputs, dim=-2)
+
     def forward(self, x, cache=None, layer=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
@@ -63,15 +100,12 @@ class CausalSelfAttention(nn.Module):
         if cache is not None:
             k, v = cache.update(layer, k, v)
 
-        kv_len = k.size(-2)
-        past_len = kv_len - T
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        if T > 1:
-            # The new queries occupy the last T rows of the causal mask.
-            att = att.masked_fill(self.bias[:, :, past_len:kv_len, :kv_len] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_dropout(att)
-        y = att @ v # (B, nh, T, kv_len) x (B, nh, kv_len, hs) -> (B, nh, T, hs)
+        if T == 1:
+            # One query can attend to every cached key. Its scores fit in one row.
+            scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            y = self.attn_dropout(F.softmax(scores, dim=-1)) @ v
+        else:
+            y = self.tiled_attention(q, k, v)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
