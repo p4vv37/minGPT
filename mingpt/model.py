@@ -28,7 +28,7 @@ class NewGELU(nn.Module):
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head masked self-attention with tiled online softmax."""
+    """Multi-head masked self-attention with scaled dot-product attention (SDPA) for full sequences."""
 
     def __init__(self, config):
         super().__init__()
@@ -104,7 +104,14 @@ class CausalSelfAttention(nn.Module):
             # One query can attend to every cached key. Its scores fit in one row.
             scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
             y = self.attn_dropout(F.softmax(scores, dim=-1)) @ v
+        elif T == k.size(-2):
+            # Training and prefill use the standard causal mask.
+            y = F.scaled_dot_product_attention(
+                q, k, v, is_causal=True,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+            )
         else:
+            # Tiled attention already handles multiple queries after a cached prefix.
             y = self.tiled_attention(q, k, v)
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 

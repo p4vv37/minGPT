@@ -8,9 +8,61 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | --- | --- | --- | --- | --- |
 | 00 | [Baseline](#step-00---baseline) | Measure training and generation on Tiny Shakespeare | [`b33be9e`](https://github.com/p4vv37/minGPT/commit/b33be9e7af0b39ddf4421826e1d2a508238cf158) | [View changes](https://github.com/p4vv37/minGPT/compare/63a5b4991565e867bd4ad8f8407e3056d1e9916f...b33be9e7af0b39ddf4421826e1d2a508238cf158) |
 | 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | [`af19a7c`](https://github.com/p4vv37/minGPT/commit/af19a7c36da679e15e1a89635de26ff214eefd8f) | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...af19a7c36da679e15e1a89635de26ff214eefd8f) |
-| 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | Current | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...main) |
+| 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | [`cd78e59`](https://github.com/p4vv37/minGPT/commit/cd78e59885260125cba9d672e544fbb4ec73b41c) | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...cd78e59885260125cba9d672e544fbb4ec73b41c) |
+| 02b | [PyTorch SDPA](#step-02b---pytorch-sdpa) | Use SDPA for training and prefill, keep direct attention for decode | Current | [View changes](https://github.com/p4vv37/minGPT/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation)
+
+## Step 02b - PyTorch SDPA
+
+**SDPA** stands for **Scaled Dot-Product Attention**. Each query is compared
+with each key using a dot product. Dividing by the square root of the head
+size keeps the scores from growing too large before softmax. With 64
+dimensions per head, this model divides each score by 8.
+
+For training and prefill, the [attention layer](mingpt/model.py#L103)
+replaces the Python loops from step 02a with a single SDPA call.
+During decode, each head has just one query, so the model keeps the
+direct calculation from step 02a.
+
+**Which kernel ran?** PyTorch automatically selects a kernel for each
+SDPA call based on the GPU, data type, tensor shapes and mask. On the
+RTX 4090, PyTorch 2.9.1 selected **memory-efficient attention** for our
+FP32 inputs. Compared with step 02a, [time to first token](#greedy-generation)
+fell from 31.805 to **3.242 ms** and [peak training memory](#training-step-comparison)
+fell from 14,125.67 to **4,501.48 MiB**.
+
+**Why keep FP32?** Step 00 used FP32. Keeping the same precision makes
+it easier to isolate the effect of changing the attention implementation.
+Forcing FlashAttention with [`sdpa_kernel`](https://docs.pytorch.org/docs/2.9/generated/torch.nn.attention.sdpa_kernel.html)
+failed on this setup because the kernel required FP16 or BF16 inputs.
+
+In a separate experiment, the entire model ran in BF16 with SDPA for
+both prefill and decode. PyTorch selected FlashAttention and generation
+reached **1,361.60 tokens/s**. The tables below cover FP32 runs only.
+
+**Why keep direct attention for decode?** Generating 512 tokens takes
+one prefill pass and 511 sequential decode steps. In a separate experiment,
+using memory-efficient attention for decode raised the time per token
+from 0.930 to 1.644 ms.
+That extra 0.714 ms repeated 511 times added about **365 ms** to generation.
+
+The GPU profiler offers a clue. With one query per head and 1,792 keys,
+the FP32 SDPA kernel launched just six CUDA thread blocks, one per head.
+That limits parallelism. On the same Q, K and V tensors, one layer's
+attention took 215.51 µs with SDPA and 17.78 µs with direct attention.
+
+**Can one query use more of the GPU?** [Flash-Decoding](https://pytorch.org/blog/flash-decoding/)
+splits the cached keys and values into chunks along the sequence dimension.
+Multiple GPU blocks can then work on the same query in parallel. A final
+reduction rescales and combines their partial results, much like the running
+sums in [step 02a](#step-02a---tiled-attention-with-online-softmax).
+This step keeps the single-row calculation and leaves Flash-Decoding
+as further reading.
+
+See [Attention Is All You Need, Section 3.2.1](https://arxiv.org/pdf/1706.03762#page=4)
+for the equation and the [PyTorch SDPA documentation](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)
+for masking and kernel selection.
 
 ## Step 02a - Tiled attention with online softmax
 
@@ -45,7 +97,7 @@ $$
 = \frac{\sum_j e^{s_j - m} v_j}{\sum_j e^{s_j - m}}
 $$
 
-For each query, [tiled_attention](mingpt/model.py#L49) keeps the running
+For each query, [tiled_attention](https://github.com/p4vv37/minGPT/blob/cd78e59885260125cba9d672e544fbb4ec73b41c/mingpt/model.py#L49) keeps the running
 maximum `row_max` and the two sums in this fraction, `numerator` and
 `denominator`. If a new block raises the maximum, every earlier term
 changes by the same factor.
@@ -66,7 +118,7 @@ In the [generation benchmark](#greedy-generation), peak memory fell from
 304.21 to **225.46 MiB**. The trade-off is visible in TTFT, which rose from
 5.344 to 31.805 ms. This implementation demonstrates the algorithm in
 PyTorch. Its Python loops launch many small GPU operations that a fused
-FlashAttention kernel combines. [Single-token decode](mingpt/model.py#L103)
+FlashAttention kernel combines. [Single-token decode](https://github.com/p4vv37/minGPT/blob/cd78e59885260125cba9d672e544fbb4ec73b41c/mingpt/model.py#L103)
 still uses the step 01 calculation because it only needs one row of scores.
 
 **Papers**
@@ -147,7 +199,7 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-Steps 00, 01 and 02a produced the same 512-character sample with the same weights and seed.
+Steps 00, 01, 02a and 02b produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
@@ -160,11 +212,11 @@ python -m benchmarks.run --generate
 ```
 
 If you already have `benchmark-results/model.pt` from step 00, skip training
-and run only `python -m benchmarks.run --generate` for steps 01 and 02a.
+and run only `python -m benchmarks.run --generate` for steps 01, 02a and 02b.
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
-`sample.txt`. The [settings at the top of the script](benchmarks/run.py#L12)
+`sample.txt`. The [settings at the top of the script](benchmarks/run.py#L13)
 control the data path, output directory and number of runs. Change `OUT`
 to keep a separate run.
 
@@ -198,11 +250,11 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01 and 02a reuse the step 00 checkpoint for generation.
+Steps 01, 02a and 02b reuse the step 00 checkpoint for generation.
 
 #### Training step comparison
 
-Does tiling also save memory during training? In a separate check, both
+Does tiling also save memory during training? In a separate check, all three
 versions started from the same initialization and used the same fixed batch
 of 8 × 2,048 random tokens. Each update included a forward pass, backward
 pass, gradient clipping and an AdamW step. Times are averages over 20 updates
@@ -210,15 +262,16 @@ after 5 warm-ups.
 
 | Step | Time per update (ms) | Peak MiB |
 | --- | ---: | ---: |
-| 01 Dynamic KV cache (cache off during training) | **219.66** | **10,697.05** |
+| 01 Dynamic KV cache (cache off during training) | 219.66 | 10,697.05 |
 | 02a Tiled attention | 377.92 | 14,125.67 |
+| 02b SDPA auto | **96.04** | **4,501.48** |
 
-Both versions train on complete sequences, so all token positions can be
+All three versions train on complete sequences, so all token positions can be
 processed in parallel. The KV cache used to generate one token at a time
 stays off throughout training.
 
-During inference,
-each block's scores can be discarded after updating the running sums.
+During inference, step 02a can discard each block's scores after updating
+the running sums.
 During training, PyTorch autograd saves intermediate tensors from many
 blocks to compute gradients. [FlashAttention](https://arxiv.org/abs/2205.14135)
 saves memory by recomputing scores and softmax probabilities from Q and K
@@ -227,16 +280,17 @@ during the backward pass.
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L330)
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L337)
 makes 512 forward passes. The baseline processes 917,248 input positions
 across those passes. Caching reduces that to 1,536 prompt positions plus 511
 single-token inputs. The last prediction never goes back into the model.
 
 | Step | TTFT (ms) | TPOT (ms) | Tokens/s | P95 (ms) | Peak MiB | KV cache MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 00 Baseline | **5.300** | 7.797 | 128.33 | 4,007.92 | 366.84 | **0** |
+| 00 Baseline | 5.300 | 7.797 | 128.33 | 4,007.92 | 366.84 | **0** |
 | 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | 304.21 | 35.98 |
 | 02a Tiled attention | 31.805 | 0.889 | 1,053.12 | 507.92 | **225.46** | 35.98 |
+| 02b SDPA prefill + direct decode | **3.242** | 0.930 | 1,069.91 | 491.35 | **225.46** | 35.98 |
 
 **Bold** marks the best measured value in each column. The TTFT difference
 between steps 00 and 01 was within run-to-run variation.
