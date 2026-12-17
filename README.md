@@ -1,147 +1,117 @@
+# minGPT - Beyond the Basics
 
-# minGPT
+Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/minGPT), this repository explores several techniques used in modern language models. Each technique is introduced through a small, runnable change to the same codebase.
 
-![mingpt](mingpt.jpg)
+## Step 00 - Baseline
 
-A PyTorch re-implementation of [GPT](https://github.com/openai/gpt-2), both training and inference. minGPT tries to be small, clean, interpretable and educational, as most of the currently available GPT model implementations can a bit sprawling. GPT is not a complicated model and this implementation is appropriately about 300 lines of code (see [mingpt/model.py](mingpt/model.py)). All that's going on is that a sequence of indices feeds into a [Transformer](https://arxiv.org/abs/1706.03762), and a probability distribution over the next index in the sequence comes out. The majority of the complexity is just being clever with batching (both across examples and over sequence length) for efficiency.
+[Karpathy's original model](mingpt/model.py) learns to predict the next character
+in Tiny Shakespeare. This step adds a [benchmark](benchmarks/run.py) to measure
+training and generation before changing the model.
 
-**note (Jan 2023)**: though I may continue to accept and change some details, minGPT is in a semi-archived state. For more recent developments see my rewrite [nanoGPT](https://github.com/karpathy/nanoGPT). Basically, minGPT became referenced across a wide variety of places (notebooks, blogs, courses, books, etc.) which made me less willing to make the bigger changes I wanted to make to move the code forward. I also wanted to change the direction a bit, from a sole focus on education to something that is still simple and hackable but has teeth (reproduces medium-sized industry benchmarks, accepts some tradeoffs to gain runtime efficiency, etc).
+**Prompt** · [Hamlet, Act 3, Scene 1](https://www.folger.edu/explore/shakespeares-works/hamlet/read/3/1/)
 
-The minGPT library is three files: [mingpt/model.py](mingpt/model.py) contains the actual Transformer model definition, [mingpt/bpe.py](mingpt/bpe.py) contains a mildly refactored Byte Pair Encoder that translates between text and sequences of integers exactly like OpenAI did in GPT, [mingpt/trainer.py](mingpt/trainer.py) is (GPT-independent) PyTorch boilerplate code that trains the model. Then there are a number of demos and projects that use the library in the `projects` folder:
+> HAMLET:<br>
+> To be, or not to be, that is the question:<br>
+> Whether 'tis nobler in the mind to suffer<br>
+> The slings and arrows of outrageous fortune,
 
-- `projects/adder` trains a GPT from scratch to add numbers (inspired by the addition section in the GPT-3 paper)
-- `projects/chargpt` trains a GPT to be a character-level language model on some input text file
-- `demo.ipynb` shows a minimal usage of the `GPT` and `Trainer` in a notebook format on a simple sorting example
-- `generate.ipynb` shows how one can load a pretrained GPT2 and generate text given some prompt
+**Model continuation** · Sampling at temperature 0.8, seed 42, excerpt
 
-### Library Installation
+```text
+Which wasper them tempty of death; let her eyes,
+Or I will acceptal pities.
 
-If you want to `import mingpt` into your project:
+KING RICHARD II:
+Tut, I will, be such a little give me positon.
 
-```
-git clone https://github.com/karpathy/minGPT.git
-cd minGPT
-pip install -e .
-```
-
-### Usage
-
-Here's how you'd instantiate a GPT-2 (124M param version):
-
-```python
-from mingpt.model import GPT
-model_config = GPT.get_default_config()
-model_config.model_type = 'gpt2'
-model_config.vocab_size = 50257 # openai's model vocabulary
-model_config.block_size = 1024  # openai's model block_size (i.e. input context length)
-model = GPT(model_config)
+TYRREL:
+What shall doth come; for then I would saw his woes.
 ```
 
-And here's how you'd train it:
+## Run the benchmark
 
-```python
-# your subclass of torch.utils.data.Dataset that emits example
-# torch LongTensor of lengths up to 1024, with integers from [0,50257)
-train_dataset = YourDataset()
+Install PyTorch and NumPy, then run these commands from the repository root.
 
-from mingpt.trainer import Trainer
-train_config = Trainer.get_default_config()
-train_config.learning_rate = 5e-4 # many possible options, see the file
-train_config.max_iters = 1000
-train_config.batch_size = 32
-trainer = Trainer(train_config, model, train_dataset)
-trainer.run()
+```bash
+curl -fL --create-dirs https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt -o projects/chargpt/input.txt
+python -m benchmarks.run --train
+python -m benchmarks.run --generate
 ```
 
-See `demo.ipynb` for a more concrete example.
+Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
+loads the checkpoint in a fresh process and writes `generate.json` and
+`sample.txt`. The [settings at the top of the script](benchmarks/run.py#L12)
+control the data path, output directory and number of runs. Change `OUT`
+to keep a separate run.
 
-### Unit tests
+## Benchmark
 
-Coverage is not super amazing just yet but:
+| Setting | Value |
+| --- | --- |
+| Dataset | [Tiny Shakespeare](https://github.com/karpathy/char-rnn/tree/master/data/tinyshakespeare), one token per character |
+| Parameters | 11,483,904 |
+| Architecture | 6 layers, 6 heads, embedding size 384 |
+| Context | 2,048 characters |
+| Training settings | FP32, seed 42, dropout 0 |
+| Hardware and software | RTX 4090, PyTorch 2.9.1, CUDA 12.8 |
 
-```
-python -m unittest discover tests
-```
+Peak memory is the maximum [tensor memory allocated by PyTorch](https://docs.pytorch.org/docs/stable/notes/cuda#memory-management)
+in each process. The six [causal masks](mingpt/model.py#L47) alone occupy 96 MiB
+at this context length. Each layer stores a 2,048 × 2,048 matrix in FP32.
 
-### todos
+### Training
 
-- add gpt-2 finetuning demo on arbitrary given text file
-- add dialog agent demo
-- better docs of outcomes for existing projects (adder, chargpt)
-- add mixed precision and related training scaling goodies
-- distributed training support
-- reproduce some benchmarks in projects/, e.g. text8 or other language modeling
-- proper logging instead of print statement amateur hour haha
-- i probably should have a requirements.txt file...
-- it should be possible to load in many other model weights other than just gpt2-\*
+By default, `--train` runs 2,500 AdamW steps on the first 90% of the text at a
+learning rate of 0.0003. Each batch contains 8 sequences of 2,048 characters, for a total of
+40,960,000 training tokens. The table shows training loss on the first and last
+batches and validation loss on one fixed batch from the remaining 10%.
 
-### References
+| Step | Time (s) | Tokens/s | Peak MiB | Training loss | Validation loss |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 00 Baseline | 534.11 | 76,689 | 10,703.14 | 4.277 → 1.233 | 4.282 → 1.524 |
 
-Code:
+The table reports results through step 2,500 of a 5,000-step experiment used
+to choose the default. Of the checkpoints saved every 500 steps, the one at
+step 2,500 had the lowest loss on the full validation split (1.565).
 
-- [openai/gpt-2](https://github.com/openai/gpt-2) has the model definition in TensorFlow, but not the training code
-- [openai/image-gpt](https://github.com/openai/image-gpt) has some more modern gpt-3 like modification in its code, good reference as well
-- [huggingface/transformers](https://github.com/huggingface/transformers) has a [language-modeling example](https://github.com/huggingface/transformers/tree/master/examples/pytorch/language-modeling). It is full-featured but as a result also somewhat challenging to trace. E.g. some large functions have as much as 90% unused code behind various branching statements that is unused in the default setting of simple language modeling
+### Greedy generation
 
-Papers + some implementation notes:
+The timed prompt is the first 1,536 characters of the validation split. The Hamlet
+sample above runs separately. To generate 512 more characters, [GPT.generate](mingpt/model.py#L283)
+makes 512 forward passes. The first reads 1,536 characters. The last reads 2,047
+and predicts character 2,048.
 
-#### Improving Language Understanding by Generative Pre-Training (GPT-1)
+| Step | TTFT (ms) | TPOT (ms) | Tokens/s | P95 (ms) | Peak MiB | KV cache MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 00 Baseline | 5.300 | 7.797 | 128.33 | 4,007.92 | 366.84 | 0 |
 
-- Our model largely follows the original transformer work
-- We trained a 12-layer decoder-only transformer with masked self-attention heads (768 dimensional states and 12 attention heads). For the position-wise feed-forward networks, we used 3072 dimensional inner states.
-- Adam max learning rate of 2.5e-4. (later GPT-3 for this model size uses 6e-4)
-- LR decay: increased linearly from zero over the first 2000 updates and annealed to 0 using a cosine schedule
-- We train for 100 epochs on minibatches of 64 randomly sampled, contiguous sequences of 512 tokens.
-- Since layernorm is used extensively throughout the model, a simple weight initialization of N(0, 0.02) was sufficient
-- bytepair encoding (BPE) vocabulary with 40,000 merges
-- residual, embedding, and attention dropouts with a rate of 0.1 for regularization.
-- modified version of L2 regularization proposed in (37), with w = 0.01 on all non bias or gain weights
-- For the activation function, we used the Gaussian Error Linear Unit (GELU).
-- We used learned position embeddings instead of the sinusoidal version proposed in the original work
-- For finetuning: We add dropout to the classifier with a rate of 0.1. learning rate of 6.25e-5 and a batchsize of 32. 3 epochs. We use a linear learning rate decay schedule with warmup over 0.2% of training. λ was set to 0.5.
-- GPT-1 model is 12 layers and d_model 768, ~117M params
+The baseline keeps no keys or values between passes. Each new token requires
+processing a longer prefix, so later tokens can cost more than the first.
 
-#### Language Models are Unsupervised Multitask Learners (GPT-2)
+TTFT and full generation benchmarks use a batch size of 1 and 5 warm-up runs each.
+The median duration of 20 full 512-token runs is saved as `median_ms` in `generate.json`.
 
-- LayerNorm was moved to the input of each sub-block, similar to a pre-activation residual network
-- an additional layer normalization was added after the final self-attention block.
-- modified initialization which accounts for the accumulation on the residual path with model depth is used. We scale the weights of residual layers at initialization by a factor of 1/√N where N is the number of residual layers. (weird because in their released code i can only find a simple use of the old 0.02... in their release of image-gpt I found it used for c_proj, and even then only for attn, not for mlp. huh. https://github.com/openai/image-gpt/blob/master/src/model.py)
-- the vocabulary is expanded to 50,257
-- increase the context size from 512 to 1024 tokens
-- larger batchsize of 512 is used
-- GPT-2 used 48 layers and d_model 1600 (vs. original 12 layers and d_model 768). ~1.542B params
+- **Time to first token (TTFT)** is the median of 100 one-token runs. It includes
+  processing the prompt already on the device and choosing the first token.
+- **Time per output token (TPOT)** estimates the average time per token after
+  the first using `(median_ms - TTFT) / 511`.
+  A separate pass records all 512 step times in `generate.json`.
+- **Tokens/s** includes the first token and equals `512 × 1000 / median_ms`.
+- **P95** is the 95th percentile of the 20 full generation times.
+- **KV cache** measures the memory occupied by keys and values retained between
+  steps. The baseline retains none (0 MiB). Peak memory includes temporary tensors.
 
-#### Language Models are Few-Shot Learners (GPT-3)
+## Related projects
 
-- GPT-3: 96 layers, 96 heads, with d_model of 12,288 (175B parameters).
-- GPT-1-like: 12 layers, 12 heads, d_model 768 (125M)
-- We use the same model and architecture as GPT-2, including the modified initialization, pre-normalization, and reversible tokenization described therein
-- we use alternating dense and locally banded sparse attention patterns in the layers of the transformer, similar to the Sparse Transformer
-- we always have the feedforward layer four times the size of the bottleneck layer, dff = 4 ∗ dmodel
-- all models use a context window of nctx = 2048 tokens.
-- Adam with β1 = 0.9, β2 = 0.95, and eps = 10−8
-- All models use weight decay of 0.1 to provide a small amount of regularization. (NOTE: GPT-1 used 0.01 I believe, see above)
-- clip the global norm of the gradient at 1.0
-- Linear LR warmup over the first 375 million tokens. Then use cosine decay for learning rate down to 10% of its value, over 260 billion tokens.
-- gradually increase the batch size linearly from a small value (32k tokens) to the full value over the first 4-12 billion tokens of training, depending on the model size.
-- full 2048-sized time context window is always used, with a special END OF DOCUMENT token delimiter
+- [nanoGPT](https://github.com/karpathy/nanoGPT) - training and reproducing GPT models
+- [nanoGPT-inference](https://github.com/czhou578/nanoGPT-inference) - standalone inference experiments
+- [Building from Scratch](https://github.com/garg-aayush/building-from-scratch) - GPT-2 training, tokenization and inference optimizations
+- [Inferno](https://github.com/yashkothari42/inferno) - building an inference engine in Rust
+- [NanoServe](https://github.com/pjdurden/nanoserve) - serving, scheduling and Triton kernels
+- [LLMs from Scratch](https://github.com/rasbt/LLMs-from-scratch) - implementing language models in PyTorch
 
-#### Generative Pretraining from Pixels (Image GPT)
+## Credits
 
-- When working with images, we pick the identity permutation πi = i for 1 ≤ i ≤ n, also known as raster order.
-- we create our own 9-bit color palette by clustering (R, G, B) pixel values using k-means with k = 512.
-- Our largest model, iGPT-XL, contains L = 60 layers and uses an embedding size of d = 3072 for a total of 6.8B parameters.
-- Our next largest model, iGPT-L, is essentially identical to GPT-2 with L = 48 layers, but contains a slightly smaller embedding size of d = 1536 (vs 1600) for a total of 1.4B parameters.
-- We use the same model code as GPT-2, except that we initialize weights in the layerdependent fashion as in Sparse Transformer (Child et al., 2019) and zero-initialize all projections producing logits.
-- We also train iGPT-M, a 455M parameter model with L = 36 and d = 1024
-- iGPT-S, a 76M parameter model with L = 24 and d = 512 (okay, and how many heads? looks like the Github code claims 8)
-- When pre-training iGPT-XL, we use a batch size of 64 and train for 2M iterations, and for all other models we use a batch size of 128 and train for 1M iterations.
-- Adam with β1 = 0.9 and β2 = 0.95
-- The learning rate is warmed up for one epoch, and then decays to 0
-- We did not use weight decay because applying a small weight decay of 0.01 did not change representation quality.
-- iGPT-S lr 0.003
-- No dropout is used.
-
-### License
-
-MIT
+Andrej Karpathy wrote the [original minGPT](https://github.com/karpathy/minGPT/tree/37baab71b9abea1b76ab957409a1cc2fbfba8a26).
+See his [original README](https://github.com/karpathy/minGPT/blob/37baab71b9abea1b76ab957409a1cc2fbfba8a26/README.md)
+and the [MIT license](LICENSE).
