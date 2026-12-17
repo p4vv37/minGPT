@@ -117,7 +117,7 @@ def token_times(model, prompt):
         times = [a.elapsed_time(b) for a, b in zip(marks, marks[1:])]
     else:
         times = [(b - a) * 1000 for a, b in zip(marks, marks[1:])]
-    kv_bytes = sum(t.nbytes for pair in cache.layers for t in pair)
+    kv_bytes = sum(page.nbytes for page in cache.pool.pages)
     return times, kv_bytes
 
 

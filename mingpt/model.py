@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from mingpt.cache import StaticCache
+from mingpt.cache import PagePool, PagedCache
 from mingpt.utils import CfgNode as CN
 
 # -----------------------------------------------------------------------------
@@ -345,7 +345,8 @@ class GPT(nn.Module):
         if required > self.block_size:
             raise ValueError(f"Generation needs {required} positions, block size is {self.block_size}")
 
-        cache = StaticCache(len(self.transformer.h), self.block_size)
+        pool = PagePool(len(self.transformer.h))
+        cache = PagedCache(pool, idx.size(0))
         for step in range(max_new_tokens):
             # Prefill with the full prompt, then decode one token at a time.
             idx_cond = idx if step == 0 else idx[:, -1:]

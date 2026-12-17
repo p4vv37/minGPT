@@ -10,9 +10,46 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | [`af19a7c`](https://github.com/p4vv37/minGPT/commit/af19a7c36da679e15e1a89635de26ff214eefd8f) | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...af19a7c36da679e15e1a89635de26ff214eefd8f) |
 | 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | [`cd78e59`](https://github.com/p4vv37/minGPT/commit/cd78e59885260125cba9d672e544fbb4ec73b41c) | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...cd78e59885260125cba9d672e544fbb4ec73b41c) |
 | 02b | [PyTorch SDPA](#step-02b---pytorch-sdpa) | Use SDPA for training and prefill, keep direct attention for decode | [`82544d5`](https://github.com/p4vv37/minGPT/commit/82544d5a1ff958389b63cf1fb5f208a6d18c7784) | [View changes](https://github.com/p4vv37/minGPT/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...82544d5a1ff958389b63cf1fb5f208a6d18c7784) |
-| 03 | [Static KV cache](#step-03---static-kv-cache) | Write new keys and values into fixed buffers | Current | [View changes](https://github.com/p4vv37/minGPT/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...main) |
+| 03 | [Static KV cache](#step-03---static-kv-cache) | Write new keys and values into fixed buffers | [`c88d597`](https://github.com/p4vv37/minGPT/commit/c88d59768289a35d61727dd52a2d2ed4d2c2c437) | [View changes](https://github.com/p4vv37/minGPT/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...c88d59768289a35d61727dd52a2d2ed4d2c2c437) |
+| 04a | [Paged KV cache](#step-04a---paged-kv-cache) | Allocate pages as sequences grow | Current | [View changes](https://github.com/p4vv37/minGPT/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation)
+
+## Step 04a - Paged KV cache
+
+**Why reserve 2,048 positions for a request that only needs 256?**
+A **page** is a fixed-size block of memory. In this model, one page holds
+the keys and values for 128 tokens across all six layers and occupies 2.25 MiB.
+
+A request with 256 cached tokens fills two pages. Token 257 needs a third
+page, leaving 127 slots for the tokens that follow. The static cache from
+step 03 reserves 36 MiB for the full context from the start.
+
+**How much fits in 36 MiB?** Consider four independent requests.
+
+| Request | Cached tokens | Pages | Static KV (MiB) | Paged KV (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| A | 1,024 | 8 | 36 | 18 |
+| B | 512 | 4 | 36 | 9 |
+| C | 256 | 2 | 36 | 4.5 |
+| D | 256 | 2 | 36 | 4.5 |
+| **Total** | **2,048** | **16** | **144** | **36** |
+
+All four requests fit in the same KV memory that one static cache reserves.
+
+Each request keeps a [page table](mingpt/cache.py#L85) that lists its pages
+in token order. This lets the [pool](mingpt/cache.py#L60) assign any free
+page when a request grows and reuse it after the request finishes.
+
+**What does paging cost?** The [single-request benchmark](#greedy-generation)
+needs 16 pages, so both caches occupy 36 MiB. Before each attention call,
+[`_gather`](mingpt/cache.py#L128) copies the pages into token order with
+`torch.cat`. In a paired run, time per decode token rose from 0.852 ms
+with static buffers to **1.022 ms** with paging. Reading directly from
+the pages would avoid this copy.
+
+See [Kwon et al. (2023), Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/pdf/2309.06180#page=6)
+for the mapping between logical and physical blocks.
 
 ## Step 03 - Static KV cache
 
@@ -21,7 +58,7 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 into it. Across 511 decode steps and six layers, that adds up to **15.7 GiB**
 of previously cached data copied during a single generation.
 
-[StaticCache](mingpt/cache.py#L29) allocates space for 2,048 positions
+[StaticCache](https://github.com/p4vv37/minGPT/blob/c88d59768289a35d61727dd52a2d2ed4d2c2c437/mingpt/cache.py#L29) allocates space for 2,048 positions
 per layer on the first write. Each subsequent update fills the next slots
 in the same buffers.
 
@@ -32,7 +69,7 @@ Decode       [A B C D E _ _ _]  A B C D E
 Decode       [A B C D E F _ _]  A B C D E F
 ```
 
-[The update](mingpt/cache.py#L40) returns a view of the written prefix.
+[The update](https://github.com/p4vv37/minGPT/blob/c88d59768289a35d61727dd52a2d2ed4d2c2c437/mingpt/cache.py#L40) returns a view of the written prefix.
 Attention sees exactly the same keys and values as before. The trade-off
 is that even a short prompt reserves the full **36 MiB** cache.
 
@@ -230,7 +267,7 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-Steps 00, 01, 02a, 02b and 03 produced the same 512-character sample with the same weights and seed.
+Steps 00, 01, 02a, 02b, 03 and 04a produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
@@ -243,7 +280,7 @@ python -m benchmarks.run --generate
 ```
 
 If you already have `benchmark-results/model.pt` from step 00, skip training
-and run only `python -m benchmarks.run --generate` for steps 01, 02a, 02b and 03.
+and run only `python -m benchmarks.run --generate` for steps 01, 02a, 02b, 03 and 04a.
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
@@ -281,7 +318,7 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01, 02a, 02b and 03 reuse the step 00 checkpoint for generation.
+Steps 01, 02a, 02b, 03 and 04a reuse the step 00 checkpoint for generation.
 
 #### Training step comparison
 
@@ -323,9 +360,10 @@ single-token inputs. The last prediction never goes back into the model.
 | 02a Tiled attention | 31.805 | 0.889 | 1,053.12 | 507.92 | **225.46** | 35.98 |
 | 02b SDPA prefill + direct decode | **3.242** | 0.930 | 1,069.91 | 491.35 | **225.46** | 35.98 |
 | 03 Static KV cache | 3.311 | 0.851 | 1,168.63 | 455.47 | 235.46 | 36.00 |
+| 04a Paged KV cache | 3.565 | 1.022 | 973.79 | 541.07 | **225.46** | 36.00 |
 
-The table keeps the original measurements for earlier steps. For a direct
-comparison with a fresh run of step 02b, see [step 03](#step-03---static-kv-cache).
+The table keeps the original measurements for earlier steps. Individual step
+descriptions include paired runs to compare implementations under similar conditions.
 
 **Bold** marks the best measured value in each column. The TTFT difference
 between steps 00 and 01 was within run-to-run variation.
