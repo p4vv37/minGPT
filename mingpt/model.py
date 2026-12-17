@@ -334,19 +334,22 @@ class GPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k=None, cache=None):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Call model.eval() before generating because KV caching requires evaluation mode.
+        Pass an empty cache to override the default paged cache for this batch.
         """
         # The last prediction never goes back into the model.
         required = idx.size(1) + max_new_tokens - 1
         if required > self.block_size:
             raise ValueError(f"Generation needs {required} positions, block size is {self.block_size}")
 
-        pool = PagePool(len(self.transformer.h))
-        cache = PagedCache(pool, idx.size(0))
+        if cache is None:
+            cache = PagedCache(PagePool(len(self.transformer.h)), idx.size(0))
+        elif len(cache):
+            raise ValueError("Generation requires an empty cache")
         for step in range(max_new_tokens):
             # Prefill with the full prompt, then decode one token at a time.
             idx_cond = idx if step == 0 else idx[:, -1:]

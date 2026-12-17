@@ -11,9 +11,59 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | [`cd78e59`](https://github.com/p4vv37/minGPT/commit/cd78e59885260125cba9d672e544fbb4ec73b41c) | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...cd78e59885260125cba9d672e544fbb4ec73b41c) |
 | 02b | [PyTorch SDPA](#step-02b---pytorch-sdpa) | Use SDPA for training and prefill, keep direct attention for decode | [`82544d5`](https://github.com/p4vv37/minGPT/commit/82544d5a1ff958389b63cf1fb5f208a6d18c7784) | [View changes](https://github.com/p4vv37/minGPT/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...82544d5a1ff958389b63cf1fb5f208a6d18c7784) |
 | 03 | [Static KV cache](#step-03---static-kv-cache) | Write new keys and values into fixed buffers | [`c88d597`](https://github.com/p4vv37/minGPT/commit/c88d59768289a35d61727dd52a2d2ed4d2c2c437) | [View changes](https://github.com/p4vv37/minGPT/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...c88d59768289a35d61727dd52a2d2ed4d2c2c437) |
-| 04a | [Paged KV cache](#step-04a---paged-kv-cache) | Allocate pages as sequences grow | Current | [View changes](https://github.com/p4vv37/minGPT/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...main) |
+| 04a | [Paged KV cache](#step-04a---paged-kv-cache) | Allocate pages as sequences grow | [`31c9994`](https://github.com/p4vv37/minGPT/commit/31c9994b9f1498bb0737913b793cda43870af85f) | [View changes](https://github.com/p4vv37/minGPT/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...31c9994b9f1498bb0737913b793cda43870af85f) |
+| 04b | [Batch benchmark](#step-04b---batch-benchmark) | Compare static and paged caches under a fixed KV budget | Current | [View changes](https://github.com/p4vv37/minGPT/compare/31c9994b9f1498bb0737913b793cda43870af85f...main) |
 
-[Training results](#training) · [Generation results](#greedy-generation)
+[Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#step-04b---batch-benchmark)
+
+## Step 04b - Batch benchmark
+
+### Why does static need four batches and paged only two?
+
+The [benchmark](benchmarks/batch.py#L31) gives each cache **288 MiB**.
+It processes 16 short prompts, then 16 long ones. Each request
+generates 128 new tokens.
+
+**Static** reserves 36 MiB per request regardless of prompt length.
+Only 8 requests fit at once (288 ÷ 36), so each group of 16 takes two batches.
+
+**Paged** allocates 2.25 MiB at a time, enough for 128 tokens.
+Each group of 16 fits in a single batch.
+
+- **Short prompts** need 3 pages for 384 prompt tokens and 1 more for
+  generation. All 16 requests use 16 × 4 × 2.25 = **144 MiB**.
+- **Long prompts** need 7 pages for 896 prompt tokens and 1 more for
+  generation. All 16 requests use 16 × 8 × 2.25 = **288 MiB**.
+
+### Which cache finishes first?
+
+| Cache | Batches × requests | Time for 32 requests | Output tokens/s |
+| --- | ---: | ---: | ---: |
+| Static | 4 × 8 | **509.25 ms** | **8,043.22** |
+| Paged | 2 × 16 | 885.62 ms | 4,625.00 |
+
+Halving the batch count still leaves 32 sequences to process. At each
+generation step, every layer [gathers pages](mingpt/cache.py#L128) with
+one `torch.cat` per sequence and one `torch.stack` per batch. A batch
+of 16 still needs 16 separate gathers before attention can run.
+
+In a separate check on the same prompts, increasing the paged batch size
+from 8 to 16 cut total time from 1,039 to 819 ms (**21%**). Static took
+466 ms with batches of 8 in that run.
+
+<details>
+<summary>How the batch benchmark runs</summary>
+
+All 32 prompts start with the same 256 characters from the validation split
+and have different endings. Both caches process every prompt in full.
+Grouping prompts by length avoids padding. Each batch finishes before
+the next starts, and the pool recycles the pages between batches.
+
+Times include prefill and decode on the RTX 4090 in FP32. The benchmark
+alternates which cache runs first and reports the median of 10 runs after
+5 warm-ups. Throughput divides 4,096 generated tokens by total time in seconds.
+
+</details>
 
 ## Step 04a - Paged KV cache
 
@@ -37,13 +87,13 @@ step 03 reserves 36 MiB for the full context from the start.
 
 All four requests fit in the same KV memory that one static cache reserves.
 
-Each request keeps a [page table](mingpt/cache.py#L85) that lists its pages
-in token order. This lets the [pool](mingpt/cache.py#L60) assign any free
+Each request keeps a [page table](https://github.com/p4vv37/minGPT/blob/31c9994b9f1498bb0737913b793cda43870af85f/mingpt/cache.py#L85) that lists its pages
+in token order. This lets the [pool](https://github.com/p4vv37/minGPT/blob/31c9994b9f1498bb0737913b793cda43870af85f/mingpt/cache.py#L60) assign any free
 page when a request grows and reuse it after the request finishes.
 
 **What does paging cost?** The [single-request benchmark](#greedy-generation)
 needs 16 pages, so both caches occupy 36 MiB. Before each attention call,
-[`_gather`](mingpt/cache.py#L128) copies the pages into token order with
+[`_gather`](https://github.com/p4vv37/minGPT/blob/31c9994b9f1498bb0737913b793cda43870af85f/mingpt/cache.py#L128) copies the pages into token order with
 `torch.cat`. In a paired run, time per decode token rose from 0.852 ms
 with static buffers to **1.022 ms** with paging. Reading directly from
 the pages would avoid this copy.
@@ -279,8 +329,9 @@ python -m benchmarks.run --train
 python -m benchmarks.run --generate
 ```
 
-If you already have `benchmark-results/model.pt` from step 00, skip training
-and run only `python -m benchmarks.run --generate` for steps 01, 02a, 02b, 03 and 04a.
+With the step 00 checkpoint, skip training. Run `python -m benchmarks.batch`
+to compare static and paged caches using the same checkpoint and `input.txt`.
+Results go to `benchmark-results/batch.json`.
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
