@@ -117,7 +117,9 @@ if __name__ == '__main__':
                 # sample from the model...
                 context = "O God, O God!"
                 x = torch.tensor([train_dataset.stoi[s] for s in context], dtype=torch.long)[None,...].to(trainer.device)
-                y = model.generate(x, 500, temperature=1.0, do_sample=True, top_k=10)[0]
+                x = x[:, -model.block_size:]
+                new_tokens = min(500, model.block_size - x.size(1) + 1)
+                y = model.generate(x, new_tokens, temperature=1.0, do_sample=True, top_k=10)[0]
                 completion = ''.join([train_dataset.itos[int(i)] for i in y])
                 print(completion)
             # save the latest model

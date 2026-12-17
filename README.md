@@ -2,11 +2,66 @@
 
 Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/minGPT), this repository explores several techniques used in modern language models. Each technique is introduced through a small, runnable change to the same codebase.
 
+## Learning timeline
+
+| Step | Technique | What changes | Commit | Diff |
+| --- | --- | --- | --- | --- |
+| 00 | [Baseline](#step-00---baseline) | Measure training and generation on Tiny Shakespeare | [`b33be9e`](https://github.com/p4vv37/minGPT/commit/b33be9e7af0b39ddf4421826e1d2a508238cf158) | [View changes](https://github.com/p4vv37/minGPT/compare/63a5b4991565e867bd4ad8f8407e3056d1e9916f...b33be9e7af0b39ddf4421826e1d2a508238cf158) |
+| 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | Current | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...main) |
+
+[Training results](#training) · [Generation results](#greedy-generation)
+
+## Step 01 - Dynamic KV cache
+
+**Why process the same four characters twice?** Once the model has read
+`A B C D`, causal attention prevents the next character, `E`, from changing
+the earlier representations. Each layer can reuse its keys and values.
+
+```text
+                         New queries     Keys and values used
+First pass (prefill)     A B C D         A B C D
+Next pass (decode)               E       A B C D E
+```
+
+[DynamicCache.update](mingpt/cache.py#L14) appends the new keys and values
+with `torch.cat`. The [attention layer](mingpt/model.py#L62) uses the last
+rows of the causal mask when several new characters arrive together.
+
+```python
+model.eval()
+output = model.generate(prompt, max_new_tokens=512)
+```
+
+In the [generation benchmark](#greedy-generation), both versions process the
+full prompt before predicting the first token. TTFT changed by just 0.044 ms,
+within run-to-run variation. For each subsequent token, the model processes
+one new position. TPOT fell from 7.797 ms to 0.846 ms and throughput rose
+**9.11×**.
+
+Peak memory fell from 366.84 MiB to 304.21 MiB because the largest attention
+matrix now occurs during prefill. The cache itself takes 35.98 MiB at 2,047
+positions per layer. Growing it with `torch.cat` still copies the entire
+prefix on every append.
+
+See [Hugging Face's caching guide](https://huggingface.co/docs/transformers/cache_explanation)
+and [Karpathy's original generation loop](https://github.com/karpathy/minGPT/blob/37baab71b9abea1b76ab957409a1cc2fbfba8a26/mingpt/model.py#L283).
+
 ## Step 00 - Baseline
 
-[Karpathy's original model](mingpt/model.py) learns to predict the next character
-in Tiny Shakespeare. This step adds a [benchmark](benchmarks/run.py) to measure
+[Karpathy's original model](https://github.com/p4vv37/minGPT/blob/b33be9e7af0b39ddf4421826e1d2a508238cf158/mingpt/model.py) learns to predict the next character
+in Tiny Shakespeare. This step adds a [benchmark](https://github.com/p4vv37/minGPT/blob/b33be9e7af0b39ddf4421826e1d2a508238cf158/benchmarks/run.py) to measure
 training and generation before changing the model.
+
+The [generation loop](https://github.com/p4vv37/minGPT/blob/b33be9e7af0b39ddf4421826e1d2a508238cf158/mingpt/model.py#L283) keeps no keys or values between
+passes. After reading `A B C D` and predicting `E`, the model reads all of
+`A B C D E` to predict the next character.
+
+In the [generation benchmark](#greedy-generation), the first pass reads 1,536
+characters. The last reads 2,047 and predicts character 2,048. As the prefix
+grows, later tokens can cost more to generate. Median TTFT was 5.300 ms
+and estimated TPOT was 7.797 ms for the remaining 511 tokens.
+
+## Sample output
 
 **Prompt** · [Hamlet, Act 3, Scene 1](https://www.folger.edu/explore/shakespeares-works/hamlet/read/3/1/)
 
@@ -28,6 +83,8 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
+The full 512-character sample matches step 00 with the same weights and seed.
+
 ## Run the benchmark
 
 Install PyTorch and NumPy, then run these commands from the repository root.
@@ -38,13 +95,17 @@ python -m benchmarks.run --train
 python -m benchmarks.run --generate
 ```
 
+With a checkpoint from step 00, run just `python -m benchmarks.run --generate`.
+The same command benchmarks full-prefix generation at step 00 and cached
+generation at step 01.
+
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
 `sample.txt`. The [settings at the top of the script](benchmarks/run.py#L12)
 control the data path, output directory and number of runs. Change `OUT`
 to keep a separate run.
 
-## Benchmark
+## Benchmark results
 
 | Setting | Value |
 | --- | --- |
@@ -74,19 +135,24 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
+Step 01 reuses the step 00 checkpoint. Training still processes full sequences
+without caching.
+
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To generate 512 more characters, [GPT.generate](mingpt/model.py#L283)
-makes 512 forward passes. The first reads 1,536 characters. The last reads 2,047
-and predicts character 2,048.
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L296)
+makes 512 forward passes. The baseline processes 917,248 input positions
+across those passes. Caching reduces that to 1,536 prompt positions plus 511
+single-token inputs. The last prediction never goes back into the model.
 
 | Step | TTFT (ms) | TPOT (ms) | Tokens/s | P95 (ms) | Peak MiB | KV cache MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 00 Baseline | 5.300 | 7.797 | 128.33 | 4,007.92 | 366.84 | 0 |
+| 00 Baseline | **5.300** | 7.797 | 128.33 | 4,007.92 | 366.84 | **0** |
+| 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | **304.21** | 35.98 |
 
-The baseline keeps no keys or values between passes. Each new token requires
-processing a longer prefix, so later tokens can cost more than the first.
+**Bold** marks the best measured value in each column. The TTFT difference
+was within run-to-run variation.
 
 TTFT and full generation benchmarks use a batch size of 1 and 5 warm-up runs each.
 The median duration of 20 full 512-token runs is saved as `median_ms` in `generate.json`.

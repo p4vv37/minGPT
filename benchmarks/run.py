@@ -95,7 +95,13 @@ def token_times(model, prompt):
     # Each forward starts one token. Keep this hook out of throughput measurements.
     marks = []
 
-    def mark(*args):
+    cache = None
+
+    def mark(module=None, args=None, kwargs=None):
+        nonlocal cache
+        # Keep a reference to measure the cache without changing generate()'s return value.
+        if kwargs is not None:
+            cache = kwargs["cache"]
         if prompt.is_cuda:
             event = torch.cuda.Event(enable_timing=True)
             event.record()
@@ -103,13 +109,16 @@ def token_times(model, prompt):
         else:
             marks.append(perf_counter())
 
-    with model.register_forward_pre_hook(mark):
+    with model.register_forward_pre_hook(mark, with_kwargs=True):
         model.generate(prompt, NEW_TOKENS)
-        mark()
+        mark()  # Record the end time of the last generated token.
     if prompt.is_cuda:
         torch.cuda.synchronize()
-        return [a.elapsed_time(b) for a, b in zip(marks, marks[1:])]
-    return [(b - a) * 1000 for a, b in zip(marks, marks[1:])]
+        times = [a.elapsed_time(b) for a, b in zip(marks, marks[1:])]
+    else:
+        times = [(b - a) * 1000 for a, b in zip(marks, marks[1:])]
+    kv_bytes = sum(t.nbytes for pair in cache.layers for t in pair)
+    return times, kv_bytes
 
 
 def write_sample(model, vocab, fallback):
@@ -144,12 +153,13 @@ def generate():
     first = measure(1, TTFT_REPEATS)
     total, ttft = median(durations), median(first)
 
+    times, kv_bytes = token_times(model, prompt)
     sample = write_sample(model, vocab, state["prompt"])
     return dict(prompt_tokens=prompt.size(1), new_tokens=NEW_TOKENS, duration_ms=durations,
                 median_ms=total, p95_ms=quantiles(durations, n=20, method="inclusive")[-1],
                 ttft_ms=ttft, first_token_ms=first, decode_ms=(total - ttft) / (NEW_TOKENS - 1),
-                tokens_per_second=NEW_TOKENS * 1000 / total, token_ms=token_times(model, prompt),
-                sample_prompt=sample)
+                tokens_per_second=NEW_TOKENS * 1000 / total, token_ms=times,
+                sample_prompt=sample, kv_bytes=kv_bytes)
 
 
 if __name__ == "__main__":
