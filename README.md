@@ -9,9 +9,40 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 00 | [Baseline](#step-00---baseline) | Measure training and generation on Tiny Shakespeare | [`b33be9e`](https://github.com/p4vv37/minGPT/commit/b33be9e7af0b39ddf4421826e1d2a508238cf158) | [View changes](https://github.com/p4vv37/minGPT/compare/63a5b4991565e867bd4ad8f8407e3056d1e9916f...b33be9e7af0b39ddf4421826e1d2a508238cf158) |
 | 01 | [Dynamic KV cache](#step-01---dynamic-kv-cache) | Reuse keys and values during generation | [`af19a7c`](https://github.com/p4vv37/minGPT/commit/af19a7c36da679e15e1a89635de26ff214eefd8f) | [View changes](https://github.com/p4vv37/minGPT/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...af19a7c36da679e15e1a89635de26ff214eefd8f) |
 | 02a | [Tiled attention](#step-02a---tiled-attention-with-online-softmax) | Compute softmax across blocks of keys | [`cd78e59`](https://github.com/p4vv37/minGPT/commit/cd78e59885260125cba9d672e544fbb4ec73b41c) | [View changes](https://github.com/p4vv37/minGPT/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...cd78e59885260125cba9d672e544fbb4ec73b41c) |
-| 02b | [PyTorch SDPA](#step-02b---pytorch-sdpa) | Use SDPA for training and prefill, keep direct attention for decode | Current | [View changes](https://github.com/p4vv37/minGPT/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...main) |
+| 02b | [PyTorch SDPA](#step-02b---pytorch-sdpa) | Use SDPA for training and prefill, keep direct attention for decode | [`82544d5`](https://github.com/p4vv37/minGPT/commit/82544d5a1ff958389b63cf1fb5f208a6d18c7784) | [View changes](https://github.com/p4vv37/minGPT/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...82544d5a1ff958389b63cf1fb5f208a6d18c7784) |
+| 03 | [Static KV cache](#step-03---static-kv-cache) | Write new keys and values into fixed buffers | Current | [View changes](https://github.com/p4vv37/minGPT/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation)
+
+## Step 03 - Static KV cache
+
+**Why copy the whole prefix to append one token?** In step 02b, each
+`torch.cat` allocated a new tensor and copied all previous keys or values
+into it. Across 511 decode steps and six layers, that adds up to **15.7 GiB**
+of previously cached data copied during a single generation.
+
+[StaticCache](mingpt/cache.py#L29) allocates space for 2,048 positions
+per layer on the first write. Each subsequent update fills the next slots
+in the same buffers.
+
+```text
+             Buffer             Visible to attention
+Prefill      [A B C D _ _ _ _]  A B C D
+Decode       [A B C D E _ _ _]  A B C D E
+Decode       [A B C D E F _ _]  A B C D E F
+```
+
+[The update](mingpt/cache.py#L40) returns a view of the written prefix.
+Attention sees exactly the same keys and values as before. The trade-off
+is that even a short prompt reserves the full **36 MiB** cache.
+
+**Did removing the copies speed up decode?** In two paired runs on the
+RTX 4090, dynamic and static caches took 0.842 vs 0.862 ms per token,
+then 0.850 vs 0.851 ms with the order reversed. The static cache kept
+the same buffer addresses throughout generation, but this workload showed
+no consistent speedup. Peak memory rose from 225.46 to 235.46 MiB.
+
+See [Hugging Face's fixed-size cache guide](https://huggingface.co/docs/transformers/en/kv_cache#fixed-size-cache).
 
 ## Step 02b - PyTorch SDPA
 
@@ -20,7 +51,7 @@ with each key using a dot product. Dividing by the square root of the head
 size keeps the scores from growing too large before softmax. With 64
 dimensions per head, this model divides each score by 8.
 
-For training and prefill, the [attention layer](mingpt/model.py#L103)
+For training and prefill, the [attention layer](https://github.com/p4vv37/minGPT/blob/82544d5a1ff958389b63cf1fb5f208a6d18c7784/mingpt/model.py#L103)
 replaces the Python loops from step 02a with a single SDPA call.
 During decode, each head has just one query, so the model keeps the
 direct calculation from step 02a.
@@ -199,7 +230,7 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-Steps 00, 01, 02a and 02b produced the same 512-character sample with the same weights and seed.
+Steps 00, 01, 02a, 02b and 03 produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
@@ -212,7 +243,7 @@ python -m benchmarks.run --generate
 ```
 
 If you already have `benchmark-results/model.pt` from step 00, skip training
-and run only `python -m benchmarks.run --generate` for steps 01, 02a and 02b.
+and run only `python -m benchmarks.run --generate` for steps 01, 02a, 02b and 03.
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
@@ -250,7 +281,7 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01, 02a and 02b reuse the step 00 checkpoint for generation.
+Steps 01, 02a, 02b and 03 reuse the step 00 checkpoint for generation.
 
 #### Training step comparison
 
@@ -291,6 +322,10 @@ single-token inputs. The last prediction never goes back into the model.
 | 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | 304.21 | 35.98 |
 | 02a Tiled attention | 31.805 | 0.889 | 1,053.12 | 507.92 | **225.46** | 35.98 |
 | 02b SDPA prefill + direct decode | **3.242** | 0.930 | 1,069.91 | 491.35 | **225.46** | 35.98 |
+| 03 Static KV cache | 3.311 | 0.851 | 1,168.63 | 455.47 | 235.46 | 36.00 |
+
+The table keeps the original measurements for earlier steps. For a direct
+comparison with a fresh run of step 02b, see [step 03](#step-03---static-kv-cache).
 
 **Bold** marks the best measured value in each column. The TTFT difference
 between steps 00 and 01 was within run-to-run variation.
@@ -305,8 +340,8 @@ The median duration of 20 full 512-token runs is saved as `median_ms` in `genera
   A separate pass records all 512 step times in `generate.json`.
 - **Tokens/s** includes the first token and equals `512 × 1000 / median_ms`.
 - **P95** is the 95th percentile of the 20 full generation times.
-- **KV cache** measures the memory occupied by keys and values retained between
-  steps. The baseline retains none (0 MiB). Peak memory includes temporary tensors.
+- **KV cache** reports the size of the allocated key and value buffers.
+  The baseline has no cache. Peak memory includes temporary tensors.
 
 ## Related projects
 
