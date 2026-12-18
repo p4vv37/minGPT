@@ -35,9 +35,9 @@ def make_prompts(vocab):
 
 def run_queue(model, groups, paged):
     layers = len(model.transformer.h)
-    weights = model.transformer.wte.weight
-    # Each position stores one key and one value per layer across all heads.
-    bytes_per_token = 2 * layers * weights.size(1) * weights.element_size()
+    attn = model.transformer.h[0].attn
+    # Each position stores one key and one value per layer across all KV heads.
+    bytes_per_token = 2 * layers * attn.kv_size * attn.c_attn.weight.element_size()
     budget = KV_MIB * 1024**2 // bytes_per_token
     pool = PagePool(layers) if paged else None
 

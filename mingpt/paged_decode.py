@@ -5,23 +5,27 @@ import triton.language as tl
 
 
 @triton.jit(do_not_specialize=["past", "layer"])
-def _decode(Q, K, V, Pages, Out, past, layer, batch_stride: tl.constexpr,
-            H: tl.constexpr, D: tl.constexpr, P: tl.constexpr):
-    # One program owns one sequence and head, including its new KV slot.
+def _decode(Q, K, V, Pages, Out, past, layer, q_stride: tl.constexpr, kv_stride: tl.constexpr,
+            H: tl.constexpr, KV: tl.constexpr, D: tl.constexpr, P: tl.constexpr):
+    # Adjacent query heads read the same KV head.
     seq, head = tl.program_id(0), tl.program_id(1)
     d = tl.arange(0, D)
-    src = seq * batch_stride + head * D + d
-    q = tl.load(Q + src)
+    group_size = H // KV
+    kv_head = head // group_size
+    q = tl.load(Q + seq * q_stride + head * D + d)
+    src = seq * kv_stride + kv_head * D + d
     k = tl.load(K + src)
     v = tl.load(V + src)
     pages = past // P + 1
     table = Pages + seq * pages
     # Each page stores [layer, K or V, head, token, channel].
-    offset = (layer * 2 * H + head) * P * D
+    offset = (layer * 2 * KV + kv_head) * P * D
     last = tl.load(table + pages - 1).to(tl.pointer_type(tl.float32))
     slot = last + offset + (past % P) * D + d
-    tl.store(slot, k)
-    tl.store(slot + H * P * D, v)
+    # Only the first query head in each group writes the shared slot.
+    if head % group_size == 0:
+        tl.store(slot, k)
+        tl.store(slot + KV * P * D, v)
 
     # Start with the new token in registers. Read only older slots from memory.
     maximum = tl.sum(q * k, 0) * (D ** -0.5)
@@ -38,7 +42,7 @@ def _decode(Q, K, V, Pages, Out, past, layer, batch_stride: tl.constexpr,
         new_max = tl.maximum(maximum, tl.max(scores, 0))
         rescale = tl.exp(maximum - new_max)
         weights = tl.exp(scores - new_max)
-        values = tl.load(ptr + H * P * D, valid[:, None], other=0.)
+        values = tl.load(ptr + KV * P * D, valid[:, None], other=0.)
         numerator = numerator * rescale + tl.sum(weights[:, None] * values, 0)
         denominator = denominator * rescale + tl.sum(weights, 0)
         maximum = new_max
@@ -104,7 +108,7 @@ def decode(q, k, v, cache, layer, past):
         raise ValueError("Triton paged decode requires power-of-two head and page sizes")
     _prepare_pages(cache, k, layer, past + 1)
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    _decode[(B, H)](q, k, v, cache.addresses, out, past, layer, q.stride(0),
-                    H, D, pool.page_size, num_warps=4)
+    _decode[(B, H)](q, k, v, cache.addresses, out, past, layer, q.stride(0), k.stride(0),
+                    H, k.size(1), D, pool.page_size, num_warps=4)
     cache.lengths[layer] = past + 1
     return out

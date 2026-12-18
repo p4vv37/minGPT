@@ -45,14 +45,31 @@ def apply_rope(x, cos, sin):
     return torch.stack((rotated_a, rotated_b), dim=-1).flatten(-2).to(x.dtype)
 
 
+def grouped_matmul(x, kv):
+    """Multiply adjacent groups of query heads by their shared K or V matrix."""
+    heads, tokens, dim = x.shape[-3:]
+    kv_heads = kv.size(-3)
+    if heads == kv_heads:
+        return x @ kv
+    # Fold the group into the rows of each matrix, keeping K/V compact.
+    grouped = x.reshape(*x.shape[:-3], kv_heads, (heads // kv_heads) * tokens, dim)
+    result = grouped @ kv
+    return result.reshape(*x.shape[:-3], heads, tokens, kv.size(-1))
+
+
 class CausalSelfAttention(nn.Module):
     """Multi-head masked self-attention with scaled dot-product attention (SDPA) for full sequences."""
 
     def __init__(self, config):
         super().__init__()
         assert config.n_embd % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_head if config.n_kv_head is None else config.n_kv_head
+        if self.n_kv_head < 1 or self.n_head % self.n_kv_head:
+            raise ValueError("n_kv_head must be a positive divisor of n_head")
+        self.head_size = config.n_embd // self.n_head
+        self.kv_size = self.n_kv_head * self.head_size
+        self.c_attn = nn.Linear(config.n_embd, config.n_embd + 2 * self.kv_size)
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
         # regularization
@@ -61,8 +78,14 @@ class CausalSelfAttention(nn.Module):
         # causal mask to ensure that attention is only applied to the left in the input sequence
         self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                      .view(1, 1, config.block_size, config.block_size))
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
+
+    def sdpa(self, q, k, v, **kwargs):
+        # Match query heads for FP32 SDPA only. Cached K/V stay compact.
+        group_size = self.n_head // self.n_kv_head
+        if group_size > 1:
+            k = k.repeat_interleave(group_size, dim=1)
+            v = v.repeat_interleave(group_size, dim=1)
+        return F.scaled_dot_product_attention(q, k, v, **kwargs)
 
     def paged_attention(self, q, cache, layer, past_len):
         # For a single prompt suffix, gathering K/V once lets SDPA process all new queries.
@@ -72,7 +95,7 @@ class CausalSelfAttention(nn.Module):
             # With ABC cached and DE as input, use rows D and E of the causal mask.
             end = past_len + q.size(-2)
             mask = self.bias[:, :, past_len:end, :end].bool()
-            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return self.sdpa(q, k, v, attn_mask=mask)
 
         # Each sequence has its own page table. Only the outputs need to be batched.
         outputs = []
@@ -103,7 +126,7 @@ class CausalSelfAttention(nn.Module):
                 if j >= stop:
                     break
                 end = j + keys.size(-2)
-                scores = (queries @ keys.transpose(-2, -1)) * scale
+                scores = grouped_matmul(queries, keys.transpose(-2, -1)) * scale
                 # Only blocks that extend past the first query need a causal mask.
                 if end - 1 > start:
                     mask = self.bias[:, :, start:stop, j:end]
@@ -114,7 +137,7 @@ class CausalSelfAttention(nn.Module):
                 rescale = torch.exp(row_max - new_max)
                 weights = torch.exp(scores - new_max)
                 # Apply dropout only to the numerator to match dropout(softmax(scores)) @ V.
-                numerator = rescale * numerator + (self.attn_dropout(weights) @ values)
+                numerator = rescale * numerator + grouped_matmul(self.attn_dropout(weights), values)
                 denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
                 row_max = new_max
                 j = end
@@ -126,15 +149,15 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, cache=None, layer=None, rope=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
-        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
-        q = q.view(B, T, self.n_head, C // self.n_head)
-        k = k.view(B, T, self.n_head, C // self.n_head)
-        v = v.view(B, T, self.n_head, C // self.n_head)
+        q, k, v = self.c_attn(x).split([C, self.kv_size, self.kv_size], dim=-1)
+        q = q.view(B, T, self.n_head, self.head_size)
+        k = k.view(B, T, self.n_kv_head, self.head_size)
+        v = v.view(B, T, self.n_kv_head, self.head_size)
         if rope is not None:
             # Rotate only new queries and keys. Cached keys are already rotated.
             q = apply_rope(q, *rope)
             k = apply_rope(k, *rope)
-            # Triton uses the same strides for Q, K and V. Only Q and K were copied.
+            # Triton uses the same strides for K and V. Rotation copied K.
             v = v.contiguous()
 
         # (batch, heads, tokens, head size)
@@ -164,17 +187,17 @@ class CausalSelfAttention(nn.Module):
                 y = self.paged_attention(q, cache, layer, paged_prefix_len)
         elif T == k.size(-2):
             # Training and prefill already have all keys and values from the projection.
-            y = F.scaled_dot_product_attention(
+            y = self.sdpa(
                 q, k, v, is_causal=True,
                 dropout_p=self.attn_dropout.p if self.training else 0.0,
             )
         else:
             # With a contiguous cache, one new query can see every key.
-            scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            scores = grouped_matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
             if T > 1:
                 end = k.size(-2)
                 scores = scores.masked_fill(self.bias[:, :, end-T:end, :end] == 0, -torch.inf)
-            y = F.softmax(scores, dim=-1) @ v
+            y = grouped_matmul(F.softmax(scores, dim=-1), v)
 
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
@@ -214,6 +237,7 @@ class GPT(nn.Module):
         C.model_type = 'gpt'
         C.n_layer = None
         C.n_head = None
+        C.n_kv_head = None  # Defaults to MHA. Use 1 for MQA or a divisor of n_head for GQA.
         C.n_embd =  None
         # these options must be filled in externally
         C.vocab_size = None

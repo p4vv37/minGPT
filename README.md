@@ -16,17 +16,62 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 05a | [PagedAttention in PyTorch](#step-05a---pagedattention-in-pytorch) | Read keys and values directly from pages | [`ac7e788`](https://github.com/p4vv37/minGPT/commit/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) | [View changes](https://github.com/p4vv37/minGPT/compare/5dc0d9b65efad3c7a22f42c7bce93a9576912978...ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) |
 | 05b | [PagedAttention in Triton](#step-05b---pagedattention-in-triton-example-of-kernel-fusion) | Write prompt K/V in parallel and fuse KV writes with attention during decode | [`46a033a`](https://github.com/p4vv37/minGPT/commit/46a033a74131ba6cee9a715e652be701a89b73ab) | [View changes](https://github.com/p4vv37/minGPT/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...46a033a74131ba6cee9a715e652be701a89b73ab) |
 | 06 | [Prefix caching](#step-06---prefix-caching) | Reuse full KV pages across requests with a common prompt prefix | [`6f20b24`](https://github.com/p4vv37/minGPT/commit/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a) | [View changes](https://github.com/p4vv37/minGPT/compare/46a033a74131ba6cee9a715e652be701a89b73ab...6f20b244d21698c0a474f4ff7fdd49653c7e0d2a) |
-| 07 | [Rotary position embeddings](#step-07---rotary-position-embeddings) | Rotate queries and keys to encode relative positions | Current | [View changes](https://github.com/p4vv37/minGPT/compare/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a...main) |
+| 07 | [Rotary position embeddings](#step-07---rotary-position-embeddings) | Rotate queries and keys to encode relative positions | [`ea24cbc`](https://github.com/p4vv37/minGPT/commit/ea24cbc71dc312b41430b0ee296c0b5b372b1893) | [View changes](https://github.com/p4vv37/minGPT/compare/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a...ea24cbc71dc312b41430b0ee296c0b5b372b1893) |
+| 08 | [MQA and GQA](#step-08---mqa-and-gqa) | Share keys and values across query heads | Current | [View changes](https://github.com/p4vv37/minGPT/compare/ea24cbc71dc312b41430b0ee296c0b5b372b1893...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#batch-results) · [Prefix reuse](#32-sequential-requests-with-a-shared-prefix)
 
+## Step 08 - MQA and GQA
+
+**Do all six query heads need their own keys and values?** Multi-head
+attention (MHA) gives each head its own K/V pair. [Multi-query attention
+(MQA)](https://arxiv.org/abs/1911.02150) shares one pair across all heads.
+[Grouped-query attention (GQA)](https://arxiv.org/abs/2305.13245) shares
+one pair per group.
+
+| Variant | Q0 | Q1 | Q2 | Q3 | Q4 | Q5 |
+| --- | --- | --- | --- | --- | --- | --- |
+| MHA | KV0 | KV1 | KV2 | KV3 | KV4 | KV5 |
+| GQA | KV0 | KV0 | KV0 | KV1 | KV1 | KV1 |
+| MQA | KV0 | KV0 | KV0 | KV0 | KV0 | KV0 |
+
+In GQA, Q0, Q1 and Q2 all use KV head 0. Each query computes its
+own softmax, so the three heads can give different weights to the same values.
+The [decode kernel](mingpt/paged_decode.py#L13) finds the shared head with
+`kv_head = query_head // group_size`. Only the first head in each group
+writes the new K/V pair to the cache.
+
+All three models use learned absolute positions as in step 06 and the same
+seed for [2,500 training steps](#training).
+
+| Metric | MHA | GQA | MQA |
+| --- | ---: | ---: | ---: |
+| Query heads | 6 | 6 | 6 |
+| KV heads | 6 | 2 | 1 |
+| Parameters | 11.48M | 10.30M | **10.01M** |
+| KV cache per request | 36 MiB | 12 MiB | **6 MiB** |
+| TTFT | 3.260 ms | 3.286 ms | **3.156 ms** |
+| TPOT | 0.775 ms | 0.788 ms | **0.751 ms** |
+| Tokens/s | 1,282 | 1,262 | **1,323** |
+| Validation loss (full split) | 1.564 | **1.546** | 1.550 |
+
+**What gets cheaper?** With 2,048 slots, each KV head costs
+`2 × 6 layers × 2,048 slots × 64 channels × 4 bytes = 6 MiB` across the model.
+Under the [288 MiB budget](#step-04b---batch-benchmark), a static cache fits
+8 requests with MHA, 24 with GQA or 48 with MQA.
+
+MQA cuts the cache from 36 to 6 MiB per request. [Throughput](#greedy-generation)
+rose by just 3% in this run. All six queries still read their keys and values
+and compute separate attention scores. During training and prefill,
+[FP32 SDPA](mingpt/model.py#L82) also gets temporary copies of the shared heads.
+
 ## Step 07 - Rotary position embeddings
 
-Rotary position embeddings (RoPE) [rotate queries and keys](mingpt/model.py#L133)
-in pairs of coordinates. Each pair has its own [rotation frequency](mingpt/model.py#L30)
+Rotary position embeddings (RoPE) [rotate queries and keys](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/mingpt/model.py#L133)
+in pairs of coordinates. Each pair has its own [rotation frequency](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/mingpt/model.py#L30)
 $\theta$. At position $p$, the pair rotates by $p\theta$.
 
-For one pair, [`apply_rope`](mingpt/model.py#L40) is a 2D rotation.
+For one pair, [`apply_rope`](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/mingpt/model.py#L40) is a 2D rotation.
 
 ```python
 def rotate(a, b, angle):
@@ -58,7 +103,7 @@ through the [training budget](#training).
 This implementation computes rotations on every forward pass.
 [Decode time per token](#greedy-generation) rose from 0.783 to 1.220 ms.
 
-[RoFormer, Eq. 16](https://arxiv.org/pdf/2104.09864#page=5) · [Benchmark settings](benchmarks/run.py#L26)
+[RoFormer, Eq. 16](https://arxiv.org/pdf/2104.09864#page=5) · [Benchmark settings](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/benchmarks/run.py#L26)
 
 ## Step 06 - Prefix caching
 
@@ -524,31 +569,33 @@ and estimated TPOT was 7.797 ms for the remaining 511 tokens.
 > Whether 'tis nobler in the mind to suffer<br>
 > The slings and arrows of outrageous fortune,
 
-**Step 07 continuation** · Sampling at temperature 0.8, seed 42, excerpt
+**Step 08 continuation (GQA)** · Sampling at temperature 0.8, seed 42, excerpt
 
 ```text
-Which each before the termour of the geerminates
-Of what that we might plebeiance of noe,
-The luking--shall scope to bear a proper's stone,
-No single thlive against my hand, which hath been
-More revenge wantons than and bear hims,
-That brave them want thy bosomen should be set,
-In peace of peaceful dost goain with your life,
+Which was the kinner of us modesty.
+
+Clown:
+There's not fair will papents by we strong.
+
+Prove:
+Yet, not is a sick to again of with he
+Should man to the shall he more change of heaven,
+To-morrow thice shows them, and so the honour,
 ```
 
 Steps 00 through 06 shared the same weights and produced the same
 [earlier continuation](https://github.com/p4vv37/minGPT/blob/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a/README.md#sample-output).
-Step 07 uses a newly trained RoPE model with the same prompt and sampling settings.
+[Step 07](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/README.md#sample-output) and step 08 use newly trained models with the same prompt and sampling settings.
 
 ## Run the benchmark
 
 Install PyTorch and NumPy. Both generation benchmarks require CUDA and
 [Triton](https://triton-lang.org/main/getting-started/installation.html)
-(tested with 3.5.1). The [paged decode path](mingpt/model.py#L157)
+(tested with 3.5.1). The [paged decode path](mingpt/model.py#L180)
 requires CUDA even for a single request. For CPU generation, use
 [step 05a](https://github.com/p4vv37/minGPT/tree/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73).
 
-The [decode kernel](mingpt/paged_decode.py#L97) requires FP32 and power-of-two
+The [decode kernel](mingpt/paged_decode.py#L101) requires FP32 and power-of-two
 head and page sizes. The benchmark uses 64 channels per head and 128 tokens
 per page. PyTorch handles multiple new tokens after a cached prefix.
 Training and full prefill still use SDPA for attention.
@@ -561,14 +608,15 @@ python -m benchmarks.run --train
 python -m benchmarks.run --generate
 ```
 
-Step 07 needs its own RoPE checkpoint. The step 00 checkpoint uses learned
-position embeddings. Both additional benchmarks use the new checkpoint
-and save results in `benchmark-results/rope/`.
+[`KV_HEADS`](benchmarks/run.py#L17) defaults to 2 (GQA). Set it to 1 for MQA
+or 6 for MHA and rerun both commands. Each setting changes the shape of the
+[projection weights](mingpt/model.py#L72) and gets its own checkpoint.
+Both additional benchmarks use the selected checkpoint.
 
 - `python -m benchmarks.batch` compares static and paged caches under a fixed KV budget with prefix reuse off (`batch.json`).
 - `python -m benchmarks.batch --prefix` compares sequential requests with prefix reuse off and on (`prefix.json`).
 
-Training saves `model.pt` and `train.json` in `benchmark-results/rope/`. Generation
+Training saves `model.pt` and `train.json` in `benchmark-results/kv-2/` for GQA. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
 `sample.txt`. The [settings at the top of the script](benchmarks/run.py#L13)
 control the data path, output directory and number of runs. Change `OUT`
@@ -579,14 +627,14 @@ to keep a separate run.
 | Setting | Value |
 | --- | --- |
 | Dataset | [Tiny Shakespeare](https://github.com/karpathy/char-rnn/tree/master/data/tinyshakespeare), one token per character |
-| Parameters | 11,483,904 through step 06, 10,697,472 with RoPE |
-| Architecture | 6 layers, 6 heads, embedding size 384 |
+| Parameters | 11,483,904 through step 06, 10,697,472 with RoPE, 10,301,184 with GQA, 10,005,504 with MQA |
+| Architecture | 6 layers, 6 query heads, embedding size 384 |
 | Context | 2,048 characters |
 | Training settings | FP32, seed 42, dropout 0 |
 | Hardware and software | RTX 4090, PyTorch 2.9.1, CUDA 12.8 |
 
 Peak memory is the maximum [tensor memory allocated by PyTorch](https://docs.pytorch.org/docs/stable/notes/cuda#memory-management)
-in each process. The six [causal masks](mingpt/model.py#L62) alone occupy 96 MiB
+in each process. The six [causal masks](mingpt/model.py#L79) alone occupy 96 MiB
 at this context length. Each layer stores a 2,048 × 2,048 matrix in FP32.
 
 ### Training
@@ -600,12 +648,15 @@ batches and validation loss on one fixed batch from the remaining 10%.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 00 Baseline | 534.11 | 76,689 | 10,703.14 | 4.277 → 1.233 | 4.282 → 1.524 |
 | 07 RoPE | 253.22 | 161,760 | 4,501.28 | 4.202 → 0.551 | 4.210 → 2.222 |
+| 08 MHA (reference) | 246.33 | 166,278 | 4,510.16 | 4.277 → 1.231 | 4.282 → 1.514 |
+| 08 GQA | 244.78 | 167,337 | 4,591.64 | 4.171 → 1.269 | 4.171 → 1.491 |
+| 08 MQA | 246.11 | 166,429 | 4,540.26 | 4.206 → 1.221 | 4.207 → 1.503 |
 
 The baseline row covers the first 2,500 steps of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01 through 06 reuse the step 00 checkpoint. Step 07 trains from scratch.
+Steps 01 through 06 reuse the step 00 checkpoint. Steps 07 and 08 train from scratch.
 The switch to SDPA in step 02b also affects training time and memory use.
 
 #### Training step comparison
@@ -636,7 +687,7 @@ during the backward pass.
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L414)
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L438)
 makes 512 forward passes. The baseline processes 917,248 input positions
 across those passes. Caching reduces that to 1,536 prompt positions plus 511
 single-token inputs. The last prediction never goes back into the model.
@@ -650,9 +701,12 @@ single-token inputs. The last prediction never goes back into the model.
 | 03 Static KV cache | 3.311 | 0.851 | 1,168.63 | 455.47 | 235.46 | 36.00 |
 | 04a Paged KV cache | 3.565 | 1.022 | 973.79 | 541.07 | 225.46 | 36.00 |
 | 05a PagedAttention in PyTorch | 3.550 | 6.046 | 165.53 | 3,286.79 | 225.46 | 36.00 |
-| 05b PagedAttention in Triton | **3.211** | **0.780** | **1,274.02** | **406.20** | 225.46 | 36.00 |
+| 05b PagedAttention in Triton | 3.211 | 0.780 | 1,274.02 | **406.20** | 225.46 | 36.00 |
 | 06 Prefix caching (reuse off) | 3.228 | 0.783 | 1,269.57 | 408.66 | 225.46 | 36.00 |
-| 07 RoPE | 3.504 | 1.220 | 816.42 | 631.40 | **217.14** | 36.00 |
+| 07 RoPE | 3.504 | 1.220 | 816.42 | 631.40 | 217.14 | 36.00 |
+| 08 MHA (reference) | 3.260 | 0.775 | 1,281.67 | 411.73 | 220.96 | 36.00 |
+| 08 GQA | 3.286 | 0.788 | 1,262.00 | 417.58 | 197.19 | 12.00 |
+| 08 MQA | **3.156** | **0.751** | **1,322.89** | 408.93 | **191.57** | 6.00 |
 
 The table keeps the original measurements for earlier steps. Individual step
 descriptions include paired runs to compare implementations under similar conditions.

@@ -14,7 +14,8 @@ CONTEXT, BATCH, SEED = 2048, 8, 42
 STEPS, NEW_TOKENS = 2500, 512
 WARMUPS, REPEATS, TTFT_REPEATS = 5, 20, 100
 DATA = Path("projects/chargpt/input.txt")
-OUT = Path("benchmark-results/rope")
+KV_HEADS = 2  # 6 = MHA, 2 = GQA, 1 = MQA
+OUT = Path(f"benchmark-results/kv-{KV_HEADS}")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 HAMLET = """HAMLET:
 To be, or not to be, that is the question:
@@ -26,7 +27,7 @@ The slings and arrows of outrageous fortune,
 def make_model(vocab):
     cfg = GPT.get_default_config()
     cfg.model_type = None
-    cfg.rope = True
+    cfg.n_kv_head = KV_HEADS
     cfg.n_layer, cfg.n_head, cfg.n_embd = 6, 6, 384
     cfg.block_size, cfg.vocab_size = CONTEXT, len(vocab)
     cfg.embd_pdrop = cfg.resid_pdrop = cfg.attn_pdrop = 0.0
