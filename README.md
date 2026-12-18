@@ -2,6 +2,8 @@
 
 Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/minGPT), this repository explores several techniques used in modern language models. Each technique is introduced through a small, runnable change to the same codebase.
 
+Follow the [commit history](https://github.com/p4vv37/minGPT-beyond-the-basics/commits/main/) to see how each step builds on the previous one. To study a single technique, select **Show the changes** under its heading to see just that commit’s diff. **Show the code** opens the full project at that step.
+
 ## Learning timeline
 
 | Step | Technique | What changes | Commit | Diff |
@@ -24,6 +26,8 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 
 ## Step 09 - BF16
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/ec8231b0c7f7ee466160367a993cf7ba0fa17a95) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/8d339d1dffd7614e858f2fb640ccd90fbad25495...ec8231b0c7f7ee466160367a993cf7ba0fa17a95)
+
 **Do we need four bytes?** [Bfloat16](https://cloud.google.com/blog/products/ai-machine-learning/bfloat16-the-secret-to-high-performance-on-cloud-tpus)
 keeps the eight exponent bits of FP32 and cuts the fraction from 23 bits
 to 7. That preserves roughly the same range but rounds nearby numbers
@@ -42,6 +46,8 @@ The next 511 tokens still use the Triton kernel, so overall throughput
 rose by only **4.6%**. The KV cache shrank from **12 to 6 MiB**.
 
 ## Step 08 - MQA and GQA
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/8d339d1dffd7614e858f2fb640ccd90fbad25495) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/ea24cbc71dc312b41430b0ee296c0b5b372b1893...8d339d1dffd7614e858f2fb640ccd90fbad25495)
 
 **Do all six query heads need their own keys and values?** Multi-head
 attention (MHA) gives each head its own K/V pair. [Multi-query attention
@@ -87,6 +93,8 @@ and compute separate attention scores. During training and prefill,
 
 ## Step 07 - Rotary position embeddings
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/ea24cbc71dc312b41430b0ee296c0b5b372b1893) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a...ea24cbc71dc312b41430b0ee296c0b5b372b1893)
+
 Rotary position embeddings (RoPE) [rotate queries and keys](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/mingpt/model.py#L133)
 in pairs of coordinates. Each pair has its own [rotation frequency](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/mingpt/model.py#L30)
 $\theta$. At position $p$, the pair rotates by $p\theta$.
@@ -126,6 +134,8 @@ This implementation computes rotations on every forward pass.
 [RoFormer, Eq. 16](https://arxiv.org/pdf/2104.09864#page=5) · [Benchmark settings](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/benchmarks/run.py#L26)
 
 ## Step 06 - Prefix caching
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/46a033a74131ba6cee9a715e652be701a89b73ab...6f20b244d21698c0a474f4ff7fdd49653c7e0d2a)
 
 **What if two requests start with the same text?** In causal attention,
 adding a different ending cannot change the keys and values of earlier
@@ -185,6 +195,8 @@ See [vLLM's automatic prefix caching design](https://docs.vllm.ai/en/stable/desi
 for a similar way to identify blocks and manage their lifetime.
 
 ## Step 05b - PagedAttention in Triton (Example of kernel fusion)
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/46a033a74131ba6cee9a715e652be701a89b73ab) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...46a033a74131ba6cee9a715e652be701a89b73ab)
 
 **What is Triton?** [Triton](https://triton-lang.org/main/index.html) is a
 language and compiler for writing GPU kernels in Python. A kernel is a function
@@ -253,6 +265,8 @@ runs cover the initial kernel compilation.
 
 ## Step 05a - PagedAttention in PyTorch
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/5dc0d9b65efad3c7a22f42c7bce93a9576912978...ac7e78873ad6ed7631b5cc86c7784fde0a5aef73)
+
 **Can attention read the pages directly?** During decode, step 04a copied
 keys and values from separate pages into contiguous tensors. That copy
 took time and required temporary GPU memory.
@@ -303,6 +317,8 @@ illustrates how a query reads keys and values from separate pages.
 
 ## Step 04b - Batch benchmark
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/5dc0d9b65efad3c7a22f42c7bce93a9576912978) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/31c9994b9f1498bb0737913b793cda43870af85f...5dc0d9b65efad3c7a22f42c7bce93a9576912978)
+
 ### Why does static need four batches and paged only two?
 
 The [benchmark](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/5dc0d9b65efad3c7a22f42c7bce93a9576912978/benchmarks/batch.py#L31) gives each cache **288 MiB**.
@@ -352,6 +368,8 @@ alternates which cache runs first and reports the median of 10 runs after
 
 ## Step 04a - Paged KV cache
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/31c9994b9f1498bb0737913b793cda43870af85f) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...31c9994b9f1498bb0737913b793cda43870af85f)
+
 **Why reserve 2,048 positions for a request that only needs 256?**
 A **page** is a fixed-size block of memory. In this model, one page holds
 the keys and values for 128 tokens across all six layers and occupies 2.25 MiB.
@@ -388,6 +406,8 @@ for the mapping between logical and physical blocks.
 
 ## Step 03 - Static KV cache
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/c88d59768289a35d61727dd52a2d2ed4d2c2c437) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...c88d59768289a35d61727dd52a2d2ed4d2c2c437)
+
 **Why copy the whole prefix to append one token?** In step 02b, each
 `torch.cat` allocated a new tensor and copied all previous keys or values
 into it. Across 511 decode steps and six layers, that adds up to **15.7 GiB**
@@ -417,6 +437,8 @@ no consistent speedup. Peak memory rose from 225.46 to 235.46 MiB.
 See [Hugging Face's fixed-size cache guide](https://huggingface.co/docs/transformers/en/kv_cache#fixed-size-cache).
 
 ## Step 02b - PyTorch SDPA
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/82544d5a1ff958389b63cf1fb5f208a6d18c7784) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/cd78e59885260125cba9d672e544fbb4ec73b41c...82544d5a1ff958389b63cf1fb5f208a6d18c7784)
 
 **SDPA** stands for **Scaled Dot-Product Attention**. Each query is compared
 with each key using a dot product. Dividing by the square root of the head
@@ -468,6 +490,8 @@ for the equation and the [PyTorch SDPA documentation](https://docs.pytorch.org/d
 for masking and kernel selection.
 
 ## Step 02a - Tiled attention with online softmax
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/cd78e59885260125cba9d672e544fbb4ec73b41c) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/af19a7c36da679e15e1a89635de26ff214eefd8f...cd78e59885260125cba9d672e544fbb4ec73b41c)
 
 **How can attention process a row in blocks if softmax needs the whole row?**
 
@@ -532,6 +556,8 @@ still uses the step 01 calculation because it only needs one row of scores.
 
 ## Step 01 - Dynamic KV cache
 
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/af19a7c36da679e15e1a89635de26ff214eefd8f) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/b33be9e7af0b39ddf4421826e1d2a508238cf158...af19a7c36da679e15e1a89635de26ff214eefd8f)
+
 **Why process the same four characters twice?** Once the model has read
 `A B C D`, causal attention prevents the next character, `E`, from changing
 the earlier representations. Each layer can reuse its keys and values.
@@ -566,6 +592,8 @@ See [Hugging Face's caching guide](https://huggingface.co/docs/transformers/cach
 and [Karpathy's original generation loop](https://github.com/karpathy/minGPT/blob/37baab71b9abea1b76ab957409a1cc2fbfba8a26/mingpt/model.py#L283).
 
 ## Step 00 - Baseline
+
+[Show the code](https://github.com/p4vv37/minGPT-beyond-the-basics/tree/b33be9e7af0b39ddf4421826e1d2a508238cf158) · [Show the changes](https://github.com/p4vv37/minGPT-beyond-the-basics/compare/63a5b4991565e867bd4ad8f8407e3056d1e9916f...b33be9e7af0b39ddf4421826e1d2a508238cf158)
 
 [Karpathy's original model](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/b33be9e7af0b39ddf4421826e1d2a508238cf158/mingpt/model.py) learns to predict the next character
 in Tiny Shakespeare. This step adds a [benchmark](https://github.com/p4vv37/minGPT-beyond-the-basics/blob/b33be9e7af0b39ddf4421826e1d2a508238cf158/benchmarks/run.py) to measure
