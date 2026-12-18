@@ -108,12 +108,25 @@ class CausalSelfAttention(nn.Module):
         paged_prefix_len = 0
         if isinstance(cache, PagedCache):
             paged_prefix_len = cache.lengths[layer]
-            cache.append(layer, k, v)
+            if not paged_prefix_len:
+                # SDPA computes prefill attention. This kernel only stores the prompt.
+                if k.is_cuda and k.dtype == torch.float32:
+                    from mingpt.paged_decode import write_prompt
+                    write_prompt(k, v, cache, layer)
+                else:
+                    cache.append(layer, k, v)
         elif cache is not None:
             k, v = cache.update(layer, k, v)
 
         if paged_prefix_len:
-            y = self.paged_attention(q, cache, layer, paged_prefix_len)
+            if T == 1:
+                if not q.is_cuda:
+                    raise RuntimeError("Single-token paged decode requires CUDA and Triton")
+                from mingpt.paged_decode import decode
+                y = decode(q, k, v, cache, layer, paged_prefix_len)
+            else:
+                cache.append(layer, k, v)
+                y = self.paged_attention(q, cache, layer, paged_prefix_len)
         elif T == k.size(-2):
             # Training and prefill already have all keys and values from the projection.
             y = F.scaled_dot_product_attention(

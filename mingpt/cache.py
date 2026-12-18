@@ -89,6 +89,7 @@ class PagedCache:
         self.pool = pool
         self.tables = [[] for _ in range(batch_size)]
         self.lengths = [0] * pool.num_layers
+        self.addresses = None
 
     def __len__(self):
         return self.lengths[0]
@@ -98,6 +99,7 @@ class PagedCache:
             self.pool.release(table)
             table.clear()
         self.lengths = [0] * self.pool.num_layers
+        self.addresses = None
 
     def append(self, layer, k, v):
         if k.size(0) != len(self.tables):

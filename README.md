@@ -13,9 +13,77 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 03 | [Static KV cache](#step-03---static-kv-cache) | Write new keys and values into fixed buffers | [`c88d597`](https://github.com/p4vv37/minGPT/commit/c88d59768289a35d61727dd52a2d2ed4d2c2c437) | [View changes](https://github.com/p4vv37/minGPT/compare/82544d5a1ff958389b63cf1fb5f208a6d18c7784...c88d59768289a35d61727dd52a2d2ed4d2c2c437) |
 | 04a | [Paged KV cache](#step-04a---paged-kv-cache) | Allocate pages as sequences grow | [`31c9994`](https://github.com/p4vv37/minGPT/commit/31c9994b9f1498bb0737913b793cda43870af85f) | [View changes](https://github.com/p4vv37/minGPT/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...31c9994b9f1498bb0737913b793cda43870af85f) |
 | 04b | [Batch benchmark](#step-04b---batch-benchmark) | Compare static and paged caches under a fixed KV budget | [`5dc0d9b`](https://github.com/p4vv37/minGPT/commit/5dc0d9b65efad3c7a22f42c7bce93a9576912978) | [View changes](https://github.com/p4vv37/minGPT/compare/31c9994b9f1498bb0737913b793cda43870af85f...5dc0d9b65efad3c7a22f42c7bce93a9576912978) |
-| 05a | [PagedAttention in PyTorch](#step-05a---pagedattention-in-pytorch) | Read keys and values directly from pages | Current | [View changes](https://github.com/p4vv37/minGPT/compare/5dc0d9b65efad3c7a22f42c7bce93a9576912978...main) |
+| 05a | [PagedAttention in PyTorch](#step-05a---pagedattention-in-pytorch) | Read keys and values directly from pages | [`ac7e788`](https://github.com/p4vv37/minGPT/commit/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) | [View changes](https://github.com/p4vv37/minGPT/compare/5dc0d9b65efad3c7a22f42c7bce93a9576912978...ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) |
+| 05b | [PagedAttention in Triton](#step-05b---pagedattention-in-triton-example-of-kernel-fusion) | Write prompt K/V in parallel and fuse KV writes with attention during decode | Current | [View changes](https://github.com/p4vv37/minGPT/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#batch-results)
+
+## Step 05b - PagedAttention in Triton (Example of kernel fusion)
+
+**What is Triton?** [Triton](https://triton-lang.org/main/index.html) is a
+language and compiler for writing GPU kernels in Python. A kernel is a function
+that runs in parallel on the GPU.
+
+Step 05b uses two kernels. Both follow the same [page table](mingpt/paged_decode.py#L75)
+to find each request's K/V in GPU memory.
+
+- **Prefill.** The [prompt kernel](mingpt/paged_decode.py#L48) copies each
+  token's keys and values into its page. One Triton program handles one
+  token across all heads. SDPA still computes attention.
+- **Decode.** The [decode kernel](mingpt/paged_decode.py#L7) writes the new
+  key and value, computes scores and accumulates the weighted sum of values.
+  One Triton program handles one head of one request. Combining these
+  operations in a single kernel is called **kernel fusion**.
+
+**Why does decode start with the newest token?** Its key and value are
+already in registers, so the kernel can use them immediately. The math is
+the [same online softmax as in step 02a](#step-02a---tiled-attention-with-online-softmax).
+With just one score $s$, the running maximum is $s$ and the weight is
+$e^{s-s}=1$. That explains why the [initial denominator is 1 and the numerator
+is the new value vector](mingpt/paged_decode.py#L26). Each older page then
+updates those same running sums.
+
+### How does the prompt kernel affect TTFT?
+
+During prefill, a 1,536-token prompt fills 12 pages. [Writing K and V
+separately](mingpt/cache.py#L124) for each page across six layers takes
+144 tensor writes. The Triton kernel copies the same data in **six kernel
+launches**, one per layer.
+
+| KV write implementation | Time to first token (TTFT) |
+| --- | ---: |
+| PyTorch | 3.530 ms |
+| Triton | **3.199 ms** |
+
+The benchmark alternated between implementations for 100 runs each.
+Both used SDPA for attention. Writing K/V in parallel reduced median TTFT
+by **9.4%**.
+
+### Batch results
+
+The [benchmark](benchmarks/batch.py#L31) uses the same 32 requests and
+288 MiB KV budget at each step. Each row reports the measurement from
+that step.
+
+| Step | Cache and implementation | Batches × requests | Time for 32 requests | Output tokens/s |
+| --- | --- | ---: | ---: | ---: |
+| 04b | Paged, gather before attention | 2 × 16 | 885.62 ms | 4,625.00 |
+| 05a | Paged, PyTorch page loop | 2 × 16 | 9,443.66 ms | 433.73 |
+| 05b | Static, PyTorch | 4 × 8 | 458.37 ms | 8,936.05 |
+| 05b | Paged, Triton | 2 × 16 | **238.11 ms** | **17,202.20** |
+
+In step 05b, both caches produced the same 4,096 tokens. The paged cache
+delivered **1.93× the throughput** of the static cache. Most of that gain
+came from fitting twice as many requests in a batch. In a separate run
+with both paths limited to batches of eight, Triton took 423.77 ms and
+static took 455.50 ms, a **7.0%** reduction.
+
+**How much does fusing the decode write help?** Before adding the prompt kernel,
+Python wrote each request’s K/V into its page and Triton computed attention.
+The 32 requests took 569.09 ms. Combining both operations in the kernel
+brought that down to **237.91 ms**. Both variants used batches of 16.
+The timings include page allocation and address table updates. Warm-up
+runs cover the initial kernel compilation.
 
 ## Step 05a - PagedAttention in PyTorch
 
@@ -24,18 +92,22 @@ keys and values from separate pages into contiguous tensors. That copy
 took time and required temporary GPU memory.
 
 The [online softmax from step 02a](#step-02a---tiled-attention-with-online-softmax)
-already processes K/V one block at a time. Now each [page](mingpt/cache.py#L127)
-is a block. Attention [updates the same running sums](mingpt/model.py#L58)
+already processes K/V one block at a time. Now each [page](https://github.com/p4vv37/minGPT/blob/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73/mingpt/cache.py#L127)
+is a block. Attention [updates the same running sums](https://github.com/p4vv37/minGPT/blob/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73/mingpt/model.py#L58)
 across all pages, so each query gets a single softmax over the entire prefix
 without copying K/V.
 
-Prefill still uses SDPA because the prompt projection already contains all
-keys and values. In the [single-request benchmark](#greedy-generation),
-time per decode token rose from **1.022 ms** to **6.046 ms**. The KV cache still uses 36 MiB.
+During prefill, the model computes K and V for the whole prompt at once.
+SDPA can use those tensors directly while the cache stores them for later.
+During decode, each new query needs the keys and values from earlier tokens.
+This is where step 05a started reading pages directly.
 
-### Batch results
+In the [single-request benchmark](#greedy-generation), time per decode token
+rose from **1.022 ms in 04a** to **6.046 ms in 05a**. Both used 36 MiB of KV cache.
 
-The [batch benchmark](benchmarks/batch.py#L31) uses the same 32 requests and
+### Batch results in PyTorch
+
+The [batch benchmark](https://github.com/p4vv37/minGPT/blob/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73/benchmarks/batch.py#L31) uses the same 32 requests and
 288 MiB KV budget as [step 04b](#step-04b---batch-benchmark).
 
 | Step | Attention input | Batches × requests | Time for 32 requests | Output tokens/s |
@@ -46,15 +118,22 @@ The [batch benchmark](benchmarks/batch.py#L31) uses the same 32 requests and
 
 In step 05a, both caches produced identical outputs across all 4,096 generated tokens.
 
-**Why is direct access slower here?** Step 04b copied K/V, then computed
-attention for the whole batch at once. The [Python loop](mingpt/model.py#L49)
-now handles each request separately. For 16 long prompts, each layer visits
-16 × 8 = **128 pages per decode step**, launching several small GPU operations
-per page. Only the final attention outputs are joined across requests.
+**Why did skipping the copy make step 05a slower?** Consider one layer
+generating the next token for 16 requests, each with eight pages of K/V.
 
-The [original PagedAttention paper, Figure 5](https://arxiv.org/pdf/2309.06180#page=5)
-shows how a GPU kernel reads scattered blocks. This implementation keeps the
-page loop in Python so each update is visible.
+- **04b** copied the pages into two tensors, one for keys and one for values.
+  PyTorch could then compute scores for all 16 requests in a single batched
+  matrix multiplication.
+- **05a** [looped over requests in Python](https://github.com/p4vv37/minGPT/blob/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73/mingpt/model.py#L49)
+  and processed one page at a time. The same layer now needed **16 × 8 = 128
+  small matrix multiplications** just to compute scores. Each page also
+  triggered separate GPU operations to update the softmax sums.
+
+Launching all those small operations cost more than the copy saved.
+[Step 05b](#step-05b---pagedattention-in-triton-example-of-kernel-fusion)
+moved the page loop into a GPU kernel, so Python could launch attention
+once per layer for the whole batch. [Figure 5 of the PagedAttention paper](https://arxiv.org/pdf/2309.06180#page=5)
+illustrates how a query reads keys and values from separate pages.
 
 ## Step 04b - Batch benchmark
 
@@ -357,11 +436,22 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-Steps 00 through 05a produced the same 512-character sample with the same weights and seed.
+Steps 00 through 05b produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
-Install PyTorch and NumPy, then run these commands from the repository root.
+Install PyTorch and NumPy. Both generation benchmarks require CUDA and
+[Triton](https://triton-lang.org/main/getting-started/installation.html)
+(tested with 3.5.1). The [paged decode path](mingpt/model.py#L122)
+requires CUDA even for a single request. For CPU generation, use
+[step 05a](https://github.com/p4vv37/minGPT/tree/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73).
+
+The [decode kernel](mingpt/paged_decode.py#L97) requires FP32 and power-of-two
+head and page sizes. The benchmark uses 64 channels per head and 128 tokens
+per page. PyTorch handles multiple new tokens after a cached prefix.
+Training and full prefill still use SDPA for attention.
+
+Run these commands from the repository root.
 
 ```bash
 curl -fL --create-dirs https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt -o projects/chargpt/input.txt
@@ -409,7 +499,7 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01 through 05a reuse the step 00 checkpoint for generation.
+Steps 01 through 05b reuse the step 00 checkpoint for generation.
 
 #### Training step comparison
 
@@ -439,7 +529,7 @@ during the backward pass.
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L352)
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L365)
 makes 512 forward passes. The baseline processes 917,248 input positions
 across those passes. Caching reduces that to 1,536 prompt positions plus 511
 single-token inputs. The last prediction never goes back into the model.
@@ -447,12 +537,13 @@ single-token inputs. The last prediction never goes back into the model.
 | Step | TTFT (ms) | TPOT (ms) | Tokens/s | P95 (ms) | Peak MiB | KV cache MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 00 Baseline | 5.300 | 7.797 | 128.33 | 4,007.92 | 366.84 | **0** |
-| 01 Dynamic KV cache | 5.344 | **0.846** | **1,169.66** | **442.60** | 304.21 | 35.98 |
+| 01 Dynamic KV cache | 5.344 | 0.846 | 1,169.66 | 442.60 | 304.21 | 35.98 |
 | 02a Tiled attention | 31.805 | 0.889 | 1,053.12 | 507.92 | **225.46** | 35.98 |
-| 02b SDPA prefill + direct decode | **3.242** | 0.930 | 1,069.91 | 491.35 | **225.46** | 35.98 |
+| 02b SDPA prefill + direct decode | 3.242 | 0.930 | 1,069.91 | 491.35 | **225.46** | 35.98 |
 | 03 Static KV cache | 3.311 | 0.851 | 1,168.63 | 455.47 | 235.46 | 36.00 |
 | 04a Paged KV cache | 3.565 | 1.022 | 973.79 | 541.07 | **225.46** | 36.00 |
 | 05a PagedAttention in PyTorch | 3.550 | 6.046 | 165.53 | 3,286.79 | **225.46** | 36.00 |
+| 05b PagedAttention in Triton | **3.211** | **0.780** | **1,274.02** | **406.20** | **225.46** | 36.00 |
 
 The table keeps the original measurements for earlier steps. Individual step
 descriptions include paired runs to compare implementations under similar conditions.
