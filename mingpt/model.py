@@ -27,6 +27,24 @@ class NewGELU(nn.Module):
     def forward(self, x):
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
+def rope_angles(positions, head_size):
+    """One rotation frequency per adjacent pair of coordinates."""
+    if head_size % 2:
+        raise ValueError("RoPE requires an even head size")
+    pairs = torch.arange(0, head_size, 2, device=positions.device)
+    frequencies = 10000.0 ** (-pairs / head_size)
+    angles = positions[:, None, None] * frequencies
+    return angles.cos(), angles.sin()
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each (a, b) pair independently, preserving its length."""
+    a, b = x[..., 0::2], x[..., 1::2]
+    rotated_a = a * cos - b * sin
+    rotated_b = a * sin + b * cos
+    return torch.stack((rotated_a, rotated_b), dim=-1).flatten(-2).to(x.dtype)
+
+
 class CausalSelfAttention(nn.Module):
     """Multi-head masked self-attention with scaled dot-product attention (SDPA) for full sequences."""
 
@@ -105,14 +123,22 @@ class CausalSelfAttention(nn.Module):
 
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-2)
 
-    def forward(self, x, cache=None, layer=None):
+    def forward(self, x, cache=None, layer=None, rope=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        q, k ,v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
+        q = q.view(B, T, self.n_head, C // self.n_head)
+        k = k.view(B, T, self.n_head, C // self.n_head)
+        v = v.view(B, T, self.n_head, C // self.n_head)
+        if rope is not None:
+            # Rotate only new queries and keys. Cached keys are already rotated.
+            q = apply_rope(q, *rope)
+            k = apply_rope(k, *rope)
+            # Triton uses the same strides for Q, K and V. Only Q and K were copied.
+            v = v.contiguous()
+
+        # (batch, heads, tokens, head size)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
         paged_prefix_len = 0
         if isinstance(cache, PagedCache):
@@ -173,8 +199,8 @@ class Block(nn.Module):
         m = self.mlp
         self.mlpf = lambda x: m.dropout(m.c_proj(m.act(m.c_fc(x)))) # MLP forward
 
-    def forward(self, x, cache=None, layer=None):
-        x = x + self.attn(self.ln_1(x), cache, layer)
+    def forward(self, x, cache=None, layer=None, rope=None):
+        x = x + self.attn(self.ln_1(x), cache, layer, rope)
         x = x + self.mlpf(self.ln_2(x))
         return x
 
@@ -192,6 +218,7 @@ class GPT(nn.Module):
         # these options must be filled in externally
         C.vocab_size = None
         C.block_size = None
+        C.rope = False
         # dropout hyperparameters
         C.embd_pdrop = 0.1
         C.resid_pdrop = 0.1
@@ -228,9 +255,10 @@ class GPT(nn.Module):
                 'gpt-nano':     dict(n_layer=3, n_head=3, n_embd=48),
             }[config.model_type])
 
+        self.head_size = config.n_embd // config.n_head
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
-            wpe = nn.Embedding(config.block_size, config.n_embd),
+            wpe = None if config.rope else nn.Embedding(config.block_size, config.n_embd),
             drop = nn.Dropout(config.embd_pdrop),
             h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
             ln_f = nn.LayerNorm(config.n_embd),
@@ -362,14 +390,16 @@ class GPT(nn.Module):
         if seq_len > self.block_size:
             raise ValueError(f"Context length {seq_len} exceeds block size {self.block_size}")
         # New tokens continue from the absolute positions already in the cache.
-        pos = torch.arange(past_len, seq_len, device=idx.device).unsqueeze(0)
-
-        # forward the GPT model itself
-        tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
-        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (1, t, n_embd)
-        x = self.transformer.drop(tok_emb + pos_emb)
+        pos = torch.arange(past_len, seq_len, device=idx.device)
+        x = self.transformer.wte(idx)
+        rope = None
+        if self.transformer.wpe is None:
+            rope = rope_angles(pos, self.head_size)  # Shared across all layers.
+        else:
+            x = x + self.transformer.wpe(pos)
+        x = self.transformer.drop(x)
         for layer, block in enumerate(self.transformer.h):
-            x = block(x, cache, layer)
+            x = block(x, cache, layer, rope)
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
 
