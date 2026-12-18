@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-from mingpt.cache import PagePool, PagedCache
+from mingpt.cache import PagePool, PagedCache, PrefixCache
 from mingpt.utils import CfgNode as CN
 
 # -----------------------------------------------------------------------------
@@ -47,6 +47,15 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
 
     def paged_attention(self, q, cache, layer, past_len):
+        # For a single prompt suffix, gathering K/V once lets SDPA process all new queries.
+        if q.is_cuda and q.size(0) == 1:
+            pages = cache.iter_pages(layer, 0)
+            k, v = [torch.cat(blocks, dim=-2).unsqueeze(0) for blocks in zip(*pages)]
+            # With ABC cached and DE as input, use rows D and E of the causal mask.
+            end = past_len + q.size(-2)
+            mask = self.bias[:, :, past_len:end, :end].bool()
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
         # Each sequence has its own page table. Only the outputs need to be batched.
         outputs = []
         for sequence in range(q.size(0)):
@@ -194,6 +203,7 @@ class GPT(nn.Module):
         assert config.vocab_size is not None
         assert config.block_size is not None
         self.block_size = config.block_size
+        self.prefix_cache = None
 
         type_given = config.model_type is not None
         params_given = all([config.n_layer is not None, config.n_head is not None, config.n_embd is not None])
@@ -334,6 +344,15 @@ class GPT(nn.Module):
         optimizer = torch.optim.AdamW(optim_groups, lr=train_config.learning_rate, betas=train_config.betas)
         return optimizer
 
+    def train(self, mode=True):
+        if mode:
+            self.prefix_cache = None
+        return super().train(mode)
+
+    def load_state_dict(self, *args, **kwargs):
+        self.prefix_cache = None
+        return super().load_state_dict(*args, **kwargs)
+
     def forward(self, idx, targets=None, cache=None):
         """For incremental inference, pass only new tokens and a cache for this batch."""
         if cache is not None and (self.training or targets is not None):
@@ -362,25 +381,40 @@ class GPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k=None, cache=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, do_sample=False, top_k=None, cache=None, reuse_prefix=False):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Call model.eval() before generating because KV caching requires evaluation mode.
         Pass an empty cache to override the default paged cache for this batch.
+        With reuse_prefix=True, pass one complete prompt per call and keep weights fixed.
+        Set model.prefix_cache = None to release the saved pages.
         """
         # The last prediction never goes back into the model.
         required = idx.size(1) + max_new_tokens - 1
         if required > self.block_size:
             raise ValueError(f"Generation needs {required} positions, block size is {self.block_size}")
 
-        if cache is None:
-            cache = PagedCache(PagePool(len(self.transformer.h)), idx.size(0))
+        if max_new_tokens <= 0:
+            return idx
+
+        layers = len(self.transformer.h)
+        idx_cond = idx
+        if reuse_prefix:
+            if idx.size(0) != 1 or cache is not None:
+                raise ValueError("Prefix reuse requires one prompt and no external cache")
+            if self.prefix_cache is None:
+                self.prefix_cache = PrefixCache(layers)
+            tokens = idx[0].tolist()
+            cache = self.prefix_cache.lookup(tokens)
+            # Prefill only the unmatched suffix. Keep the full prompt in the output.
+            idx_cond = idx[:, len(cache):]
+        elif cache is None:
+            cache = PagedCache(PagePool(layers), idx.size(0))
         elif len(cache):
             raise ValueError("Generation requires an empty cache")
-        for step in range(max_new_tokens):
-            # Prefill with the full prompt, then decode one token at a time.
-            idx_cond = idx if step == 0 else idx[:, -1:]
+
+        for _ in range(max_new_tokens):
             logits, _ = self(idx_cond, cache=cache)
             # pluck the logits at the final step and scale by desired temperature
             logits = logits[:, -1, :] / temperature
@@ -397,5 +431,8 @@ class GPT(nn.Module):
                 _, idx_next = torch.topk(probs, k=1, dim=-1)
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
+            idx_cond = idx_next
 
+        if reuse_prefix:
+            self.prefix_cache.remember(tokens, cache)
         return idx

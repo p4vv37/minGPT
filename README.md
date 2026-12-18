@@ -14,9 +14,69 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 04a | [Paged KV cache](#step-04a---paged-kv-cache) | Allocate pages as sequences grow | [`31c9994`](https://github.com/p4vv37/minGPT/commit/31c9994b9f1498bb0737913b793cda43870af85f) | [View changes](https://github.com/p4vv37/minGPT/compare/c88d59768289a35d61727dd52a2d2ed4d2c2c437...31c9994b9f1498bb0737913b793cda43870af85f) |
 | 04b | [Batch benchmark](#step-04b---batch-benchmark) | Compare static and paged caches under a fixed KV budget | [`5dc0d9b`](https://github.com/p4vv37/minGPT/commit/5dc0d9b65efad3c7a22f42c7bce93a9576912978) | [View changes](https://github.com/p4vv37/minGPT/compare/31c9994b9f1498bb0737913b793cda43870af85f...5dc0d9b65efad3c7a22f42c7bce93a9576912978) |
 | 05a | [PagedAttention in PyTorch](#step-05a---pagedattention-in-pytorch) | Read keys and values directly from pages | [`ac7e788`](https://github.com/p4vv37/minGPT/commit/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) | [View changes](https://github.com/p4vv37/minGPT/compare/5dc0d9b65efad3c7a22f42c7bce93a9576912978...ac7e78873ad6ed7631b5cc86c7784fde0a5aef73) |
-| 05b | [PagedAttention in Triton](#step-05b---pagedattention-in-triton-example-of-kernel-fusion) | Write prompt K/V in parallel and fuse KV writes with attention during decode | Current | [View changes](https://github.com/p4vv37/minGPT/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...main) |
+| 05b | [PagedAttention in Triton](#step-05b---pagedattention-in-triton-example-of-kernel-fusion) | Write prompt K/V in parallel and fuse KV writes with attention during decode | [`46a033a`](https://github.com/p4vv37/minGPT/commit/46a033a74131ba6cee9a715e652be701a89b73ab) | [View changes](https://github.com/p4vv37/minGPT/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...46a033a74131ba6cee9a715e652be701a89b73ab) |
+| 06 | [Prefix caching](#step-06---prefix-caching) | Reuse full KV pages across requests with a common prompt prefix | Current | [View changes](https://github.com/p4vv37/minGPT/compare/46a033a74131ba6cee9a715e652be701a89b73ab...main) |
 
-[Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#batch-results)
+[Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#batch-results) · [Prefix reuse](#32-sequential-requests-with-a-shared-prefix)
+
+## Step 06 - Prefix caching
+
+**What if two requests start with the same text?** In causal attention,
+adding a different ending cannot change the keys and values of earlier
+tokens. A second request can reuse them and run prefill only on the new ending.
+
+Imagine two tokens per page. After processing `A B C D E`, the cache keeps
+`[A B]` and `[C D]`. For `A B C D F`, only `F` needs a forward pass.
+For `X B C D F`, even `[C D]` needs recomputing because its context changed.
+
+The [lookup](mingpt/cache.py#L147) identifies each page by its token IDs and
+the previous page's ID. It stops at the first mismatch. Only [complete prompt
+pages](mingpt/cache.py#L163) are retained. Even an identical prompt needs at
+least one input token to compute logits, so a prompt ending exactly on a
+page boundary recomputes its last page.
+
+### 32 sequential requests with a shared prefix
+
+Imagine asking 32 different questions about the same document. The
+[benchmark](benchmarks/batch.py#L83) sends one request at a time. Each
+prompt starts with the same 1,536 tokens and ends with 128 different tokens.
+Each response adds 128 generated tokens.
+
+```bash
+python -m benchmarks.batch --prefix
+```
+
+| Metric | Reuse off | Reuse on |
+| --- | ---: | ---: |
+| Prefill tokens processed | 53,248 | **5,632** |
+| TTFT, first request | 3.714 ms | 3.712 ms |
+| TTFT, requests 2-32 | 3.721 ms | **2.267 ms** |
+| Time for all 32 requests | 3.368 s | 3.337 s |
+| Output tokens/s | 1,216.15 | 1,227.35 |
+
+The first token arrived **39.1% sooner** on subsequent requests. Total
+time fell by just **0.9%** in this run. Both paths generated the same
+4,096 tokens.
+
+The first request starts with an empty cache. Each of the next 31 requests
+reuses 12 pages and processes only its own ending. That cuts prefill from
+32 × 1,664 to 1,664 + 31 × 128 tokens, **89.4% fewer**.
+
+[SDPA](mingpt/model.py#L49) still reads the cached keys and values to compute
+attention for the new queries. Each request also needs 127 decode steps
+after its first output token. Those steps account for most of the total time.
+
+Pass one full prompt at a time to [generate](mingpt/model.py#L384).
+
+```python
+model.eval()
+first = model.generate(prompt_a, 128, reuse_prefix=True)
+second = model.generate(prompt_b, 128, reuse_prefix=True)
+model.prefix_cache = None  # Release the retained pages.
+```
+
+See [vLLM's automatic prefix caching design](https://docs.vllm.ai/en/stable/design/prefix_caching/)
+for a similar way to identify blocks and manage their lifetime.
 
 ## Step 05b - PagedAttention in Triton (Example of kernel fusion)
 
@@ -24,13 +84,13 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 language and compiler for writing GPU kernels in Python. A kernel is a function
 that runs in parallel on the GPU.
 
-Step 05b uses two kernels. Both follow the same [page table](mingpt/paged_decode.py#L75)
+Step 05b uses two kernels. Both follow the same [page table](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/mingpt/paged_decode.py#L75)
 to find each request's K/V in GPU memory.
 
-- **Prefill.** The [prompt kernel](mingpt/paged_decode.py#L48) copies each
+- **Prefill.** The [prompt kernel](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/mingpt/paged_decode.py#L48) copies each
   token's keys and values into its page. One Triton program handles one
   token across all heads. SDPA still computes attention.
-- **Decode.** The [decode kernel](mingpt/paged_decode.py#L7) writes the new
+- **Decode.** The [decode kernel](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/mingpt/paged_decode.py#L7) writes the new
   key and value, computes scores and accumulates the weighted sum of values.
   One Triton program handles one head of one request. Combining these
   operations in a single kernel is called **kernel fusion**.
@@ -40,13 +100,13 @@ already in registers, so the kernel can use them immediately. The math is
 the [same online softmax as in step 02a](#step-02a---tiled-attention-with-online-softmax).
 With just one score $s$, the running maximum is $s$ and the weight is
 $e^{s-s}=1$. That explains why the [initial denominator is 1 and the numerator
-is the new value vector](mingpt/paged_decode.py#L26). Each older page then
+is the new value vector](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/mingpt/paged_decode.py#L26). Each older page then
 updates those same running sums.
 
 ### How does the prompt kernel affect TTFT?
 
 During prefill, a 1,536-token prompt fills 12 pages. [Writing K and V
-separately](mingpt/cache.py#L124) for each page across six layers takes
+separately](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/mingpt/cache.py#L124) for each page across six layers takes
 144 tensor writes. The Triton kernel copies the same data in **six kernel
 launches**, one per layer.
 
@@ -61,7 +121,7 @@ by **9.4%**.
 
 ### Batch results
 
-The [benchmark](benchmarks/batch.py#L31) uses the same 32 requests and
+The [benchmark](https://github.com/p4vv37/minGPT/blob/46a033a74131ba6cee9a715e652be701a89b73ab/benchmarks/batch.py#L31) uses the same 32 requests and
 288 MiB KV budget at each step. Each row reports the measurement from
 that step.
 
@@ -436,13 +496,13 @@ TYRREL:
 What shall doth come; for then I would saw his woes.
 ```
 
-Steps 00 through 05b produced the same 512-character sample with the same weights and seed.
+Steps 00 through 06 produced the same 512-character sample with the same weights and seed.
 
 ## Run the benchmark
 
 Install PyTorch and NumPy. Both generation benchmarks require CUDA and
 [Triton](https://triton-lang.org/main/getting-started/installation.html)
-(tested with 3.5.1). The [paged decode path](mingpt/model.py#L122)
+(tested with 3.5.1). The [paged decode path](mingpt/model.py#L131)
 requires CUDA even for a single request. For CPU generation, use
 [step 05a](https://github.com/p4vv37/minGPT/tree/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73).
 
@@ -459,9 +519,11 @@ python -m benchmarks.run --train
 python -m benchmarks.run --generate
 ```
 
-With the step 00 checkpoint, skip training. Run `python -m benchmarks.batch`
-to compare static and paged caches using the same checkpoint and `input.txt`.
-Results go to `benchmark-results/batch.json`.
+With the step 00 checkpoint, skip training. Two additional benchmarks use
+the same checkpoint and save results in `benchmark-results/`.
+
+- `python -m benchmarks.batch` compares static and paged caches under a fixed KV budget with prefix reuse off (`batch.json`).
+- `python -m benchmarks.batch --prefix` compares sequential requests with prefix reuse off and on (`prefix.json`).
 
 Training saves `model.pt` and `train.json` in `benchmark-results/`. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
@@ -499,7 +561,7 @@ The table reports results through step 2,500 of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01 through 05b reuse the step 00 checkpoint for generation.
+Steps 01 through 06 reuse the step 00 checkpoint for generation.
 
 #### Training step comparison
 
@@ -529,7 +591,7 @@ during the backward pass.
 ### Greedy generation
 
 The timed prompt is the first 1,536 characters of the validation split. The Hamlet
-sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L365)
+sample above runs separately. To produce 512 new characters, [GPT.generate](mingpt/model.py#L384)
 makes 512 forward passes. The baseline processes 917,248 input positions
 across those passes. Caching reduces that to 1,536 prompt positions plus 511
 single-token inputs. The last prediction never goes back into the model.
@@ -544,6 +606,7 @@ single-token inputs. The last prediction never goes back into the model.
 | 04a Paged KV cache | 3.565 | 1.022 | 973.79 | 541.07 | **225.46** | 36.00 |
 | 05a PagedAttention in PyTorch | 3.550 | 6.046 | 165.53 | 3,286.79 | **225.46** | 36.00 |
 | 05b PagedAttention in Triton | **3.211** | **0.780** | **1,274.02** | **406.20** | **225.46** | 36.00 |
+| 06 Prefix caching (reuse off) | 3.228 | 0.783 | 1,269.57 | 408.66 | **225.46** | 36.00 |
 
 The table keeps the original measurements for earlier steps. Individual step
 descriptions include paired runs to compare implementations under similar conditions.

@@ -134,3 +134,46 @@ class PagedCache:
             count = min(remaining, self.pool.page_size)
             yield keys[:, :count], values[:, :count]
             remaining -= count
+
+
+class PrefixCache:
+    """Keep complete prompt pages across sequential requests to one model."""
+
+    def __init__(self, num_layers, page_size=128):
+        self.pool = PagePool(num_layers, page_size)
+        self.index = {}
+        self.reused = 0
+
+    def lookup(self, tokens):
+        cache = PagedCache(self.pool, 1)
+        size = self.pool.page_size
+        previous = None
+        # Leave at least one token to compute the next-token logits.
+        for end in range(size, len(tokens), size):
+            key = (previous, tuple(tokens[end - size:end]))
+            if key not in self.index:
+                break
+            previous = self.index[key]
+            cache.tables[0].append(previous)
+
+        self.reused = len(cache.tables[0]) * size
+        cache.lengths = [self.reused] * self.pool.num_layers
+        return cache
+
+    def remember(self, tokens, cache):
+        # A page's K/V depends on all earlier tokens, even if its own tokens match.
+        size = self.pool.page_size
+        table = cache.tables[0]
+        shared = self.reused // size
+        previous = table[shared - 1] if shared else None
+        for start in range(self.reused, len(tokens) - size + 1, size):
+            key = (previous, tuple(tokens[start:start + size]))
+            if key in self.index:
+                # An exact match on a page boundary recomputed the last page.
+                break
+            previous = table[shared]
+            self.index[key] = previous
+            shared += 1
+
+        # Only the index keeps pages. Recycle the partial tail and generated tokens.
+        self.pool.release(table[shared:])
