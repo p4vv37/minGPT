@@ -99,7 +99,7 @@ class PagedCache:
             table.clear()
         self.lengths = [0] * self.pool.num_layers
 
-    def update(self, layer, k, v):
+    def append(self, layer, k, v):
         if k.size(0) != len(self.tables):
             raise ValueError("Batch size must match the number of page tables")
 
@@ -108,7 +108,6 @@ class PagedCache:
         for table, keys, values in zip(self.tables, k, v):
             self._write(table, layer, start, keys, values)
         self.lengths[layer] = end
-        return self._gather(layer, end)
 
     def _write(self, table, layer, start, k, v):
         # Fill the current page before requesting another one.
@@ -125,20 +124,11 @@ class PagedCache:
             k, v = k[:, count:], v[:, count:]
             page, offset = page + 1, 0
 
-    def _gather(self, layer, end):
-        # Ordinary attention expects K and V in token order, regardless of physical page IDs.
-        sequences = []
-        for table in self.tables:
-            blocks = [self.pool.pages[page][layer] for page in table]
-            # Read only the written part of the last page, which may have been reused.
-            last_count = end - (len(table) - 1) * self.pool.page_size
-            blocks[-1] = blocks[-1][:, :, :last_count]
-            sequences.append(torch.cat(blocks, dim=-2))
-
-        # (K/V, batch, heads, tokens, head_size)
-        if len(sequences) == 1:
-            # Add the batch dimension without copying the sequence.
-            kv = sequences[0].unsqueeze(1)
-        else:
-            kv = torch.stack(sequences, dim=1)
-        return kv.unbind(0)
+    def iter_pages(self, layer, sequence):
+        """Yield K/V views in token order, skipping unused slots on the last page."""
+        remaining = self.lengths[layer]
+        for page_id in self.tables[sequence]:
+            keys, values = self.pool.pages[page_id][layer]
+            count = min(remaining, self.pool.page_size)
+            yield keys[:, :count], values[:, :count]
+            remaining -= count

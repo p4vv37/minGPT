@@ -46,10 +46,17 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
 
-    def tiled_attention(self, q, k, v, tile_size=128):
-        """Compute attention one block of queries and keys at a time."""
-        # Queries may start after a previously cached prefix.
-        past_len = k.size(-2) - q.size(-2)
+    def paged_attention(self, q, cache, layer, past_len):
+        # Each sequence has its own page table. Only the outputs need to be batched.
+        outputs = []
+        for sequence in range(q.size(0)):
+            blocks = list(cache.iter_pages(layer, sequence))
+            queries = q[sequence:sequence + 1]
+            outputs.append(self.online_attention(queries, blocks, past_len))
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+    def online_attention(self, q, blocks, past_len, tile_size=128):
+        """Accumulate softmax over K/V blocks in logical token order."""
         scale = 1.0 / math.sqrt(q.size(-1))
         outputs = []
 
@@ -63,11 +70,12 @@ class CausalSelfAttention(nn.Module):
             denominator = torch.zeros_like(row_max)
             numerator = torch.zeros_like(queries)
 
-            # Keys beyond this block's last query are in the future for every row.
-            for j in range(0, stop, tile_size):
-                end = min(j + tile_size, stop)
-                keys = k[:, :, j:end]
-                values = v[:, :, j:end]
+            # Key positions follow token order, independent of physical page IDs.
+            j = 0
+            for keys, values in blocks:
+                if j >= stop:
+                    break
+                end = j + keys.size(-2)
                 scores = (queries @ keys.transpose(-2, -1)) * scale
                 # Only blocks that extend past the first query need a causal mask.
                 if end - 1 > start:
@@ -82,10 +90,11 @@ class CausalSelfAttention(nn.Module):
                 numerator = rescale * numerator + (self.attn_dropout(weights) @ values)
                 denominator = rescale * denominator + weights.sum(dim=-1, keepdim=True)
                 row_max = new_max
+                j = end
 
             outputs.append(numerator / denominator)
 
-        return torch.cat(outputs, dim=-2)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-2)
 
     def forward(self, x, cache=None, layer=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
@@ -96,23 +105,29 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
-        # Only new tokens need queries. Keys and values span the whole prefix.
-        if cache is not None:
+        paged_prefix_len = 0
+        if isinstance(cache, PagedCache):
+            paged_prefix_len = cache.lengths[layer]
+            cache.append(layer, k, v)
+        elif cache is not None:
             k, v = cache.update(layer, k, v)
 
-        if T == 1:
-            # One query can attend to every cached key. Its scores fit in one row.
-            scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            y = self.attn_dropout(F.softmax(scores, dim=-1)) @ v
+        if paged_prefix_len:
+            y = self.paged_attention(q, cache, layer, paged_prefix_len)
         elif T == k.size(-2):
-            # Training and prefill use the standard causal mask.
+            # Training and prefill already have all keys and values from the projection.
             y = F.scaled_dot_product_attention(
                 q, k, v, is_causal=True,
                 dropout_p=self.attn_dropout.p if self.training else 0.0,
             )
         else:
-            # Tiled attention already handles multiple queries after a cached prefix.
-            y = self.tiled_attention(q, k, v)
+            # With a contiguous cache, one new query can see every key.
+            scores = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            if T > 1:
+                end = k.size(-2)
+                scores = scores.masked_fill(self.bias[:, :, end-T:end, :end] == 0, -torch.inf)
+            y = F.softmax(scores, dim=-1) @ v
+
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
