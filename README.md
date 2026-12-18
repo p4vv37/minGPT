@@ -17,9 +17,29 @@ Starting with [Andrej Karpathy's original minGPT](https://github.com/karpathy/mi
 | 05b | [PagedAttention in Triton](#step-05b---pagedattention-in-triton-example-of-kernel-fusion) | Write prompt K/V in parallel and fuse KV writes with attention during decode | [`46a033a`](https://github.com/p4vv37/minGPT/commit/46a033a74131ba6cee9a715e652be701a89b73ab) | [View changes](https://github.com/p4vv37/minGPT/compare/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73...46a033a74131ba6cee9a715e652be701a89b73ab) |
 | 06 | [Prefix caching](#step-06---prefix-caching) | Reuse full KV pages across requests with a common prompt prefix | [`6f20b24`](https://github.com/p4vv37/minGPT/commit/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a) | [View changes](https://github.com/p4vv37/minGPT/compare/46a033a74131ba6cee9a715e652be701a89b73ab...6f20b244d21698c0a474f4ff7fdd49653c7e0d2a) |
 | 07 | [Rotary position embeddings](#step-07---rotary-position-embeddings) | Rotate queries and keys to encode relative positions | [`ea24cbc`](https://github.com/p4vv37/minGPT/commit/ea24cbc71dc312b41430b0ee296c0b5b372b1893) | [View changes](https://github.com/p4vv37/minGPT/compare/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a...ea24cbc71dc312b41430b0ee296c0b5b372b1893) |
-| 08 | [MQA and GQA](#step-08---mqa-and-gqa) | Share keys and values across query heads | Current | [View changes](https://github.com/p4vv37/minGPT/compare/ea24cbc71dc312b41430b0ee296c0b5b372b1893...main) |
+| 08 | [MQA and GQA](#step-08---mqa-and-gqa) | Share keys and values across query heads | [`8d339d1`](https://github.com/p4vv37/minGPT/commit/8d339d1dffd7614e858f2fb640ccd90fbad25495) | [View changes](https://github.com/p4vv37/minGPT/compare/ea24cbc71dc312b41430b0ee296c0b5b372b1893...8d339d1dffd7614e858f2fb640ccd90fbad25495) |
+| 09 | [BF16](#step-09---bf16) | Train with mixed precision and halve KV storage | Current | [View changes](https://github.com/p4vv37/minGPT/compare/8d339d1dffd7614e858f2fb640ccd90fbad25495...main) |
 
 [Training results](#training) · [Generation results](#greedy-generation) · [Batch results](#batch-results) · [Prefix reuse](#32-sequential-requests-with-a-shared-prefix)
+
+## Step 09 - BF16
+
+**Do we need four bytes?** [Bfloat16](https://cloud.google.com/blog/products/ai-machine-learning/bfloat16-the-secret-to-high-performance-on-cloud-tpus)
+keeps the eight exponent bits of FP32 and cuts the fraction from 23 bits
+to 7. That preserves roughly the same range but rounds nearby numbers
+to the same value.
+
+During [training](benchmarks/run.py#L81), PyTorch [autocast](https://docs.pytorch.org/docs/2.9/amp.html)
+runs matrix multiplications in BF16 while weights and optimizer state
+stay in FP32. During generation, both weights and KV pages use BF16.
+The [Triton kernel](mingpt/paged_decode.py#L30) converts values to FP32
+before accumulating dot products and softmax sums.
+
+**Did FlashAttention finally run?** Yes. On the same GQA checkpoint,
+the profiler showed memory-efficient SDPA for FP32 prefill and FlashAttention
+for BF16. [Time to first token](#greedy-generation) fell from **3.197 to 1.089 ms**.
+The next 511 tokens still use the Triton kernel, so overall throughput
+rose by only **4.6%**. The KV cache shrank from **12 to 6 MiB**.
 
 ## Step 08 - MQA and GQA
 
@@ -37,7 +57,7 @@ one pair per group.
 
 In GQA, Q0, Q1 and Q2 all use KV head 0. Each query computes its
 own softmax, so the three heads can give different weights to the same values.
-The [decode kernel](mingpt/paged_decode.py#L13) finds the shared head with
+The [decode kernel](https://github.com/p4vv37/minGPT/blob/8d339d1dffd7614e858f2fb640ccd90fbad25495/mingpt/paged_decode.py#L13) finds the shared head with
 `kv_head = query_head // group_size`. Only the first head in each group
 writes the new K/V pair to the cache.
 
@@ -63,7 +83,7 @@ Under the [288 MiB budget](#step-04b---batch-benchmark), a static cache fits
 MQA cuts the cache from 36 to 6 MiB per request. [Throughput](#greedy-generation)
 rose by just 3% in this run. All six queries still read their keys and values
 and compute separate attention scores. During training and prefill,
-[FP32 SDPA](mingpt/model.py#L82) also gets temporary copies of the shared heads.
+[FP32 SDPA](https://github.com/p4vv37/minGPT/blob/8d339d1dffd7614e858f2fb640ccd90fbad25495/mingpt/model.py#L82) also gets temporary copies of the shared heads.
 
 ## Step 07 - Rotary position embeddings
 
@@ -422,7 +442,7 @@ failed on this setup because the kernel required FP16 or BF16 inputs.
 
 In a separate experiment, the entire model ran in BF16 with SDPA for
 both prefill and decode. PyTorch selected FlashAttention and generation
-reached **1,361.60 tokens/s**. The tables below cover FP32 runs only.
+reached **1,361.60 tokens/s**. Step 09 revisits BF16 with paged decode in Triton.
 
 **Why keep direct attention for decode?** Generating 512 tokens takes
 one prefill pass and 511 sequential decode steps. In a separate experiment,
@@ -569,23 +589,23 @@ and estimated TPOT was 7.797 ms for the remaining 511 tokens.
 > Whether 'tis nobler in the mind to suffer<br>
 > The slings and arrows of outrageous fortune,
 
-**Step 08 continuation (GQA)** · Sampling at temperature 0.8, seed 42, excerpt
+**Step 09 continuation (BF16 GQA)** · Sampling at temperature 0.8, seed 42, excerpt
 
 ```text
-Which was the kinner of us modesty.
+Which was the kinn with upon distraught,
+And she when I make with lap with so behalor,
+Speak the stacking, be sick the king, with weps
+That anger terms, and happy the change dead.
 
-Clown:
-There's not fair will papents by we strong.
+COROLAOLUCE:
+Where subject a man, gentlemen? which one 'Romagine!
 
-Prove:
-Yet, not is a sick to again of with he
-Should man to the shall he more change of heaven,
-To-morrow thice shows them, and so the honour,
+TYBALT:
 ```
 
 Steps 00 through 06 shared the same weights and produced the same
 [earlier continuation](https://github.com/p4vv37/minGPT/blob/6f20b244d21698c0a474f4ff7fdd49653c7e0d2a/README.md#sample-output).
-[Step 07](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/README.md#sample-output) and step 08 use newly trained models with the same prompt and sampling settings.
+[Step 07](https://github.com/p4vv37/minGPT/blob/ea24cbc71dc312b41430b0ee296c0b5b372b1893/README.md#sample-output) and [step 08](https://github.com/p4vv37/minGPT/blob/8d339d1dffd7614e858f2fb640ccd90fbad25495/README.md#sample-output) used earlier checkpoints with the same prompt and sampling settings.
 
 ## Run the benchmark
 
@@ -595,7 +615,7 @@ Install PyTorch and NumPy. Both generation benchmarks require CUDA and
 requires CUDA even for a single request. For CPU generation, use
 [step 05a](https://github.com/p4vv37/minGPT/tree/ac7e78873ad6ed7631b5cc86c7784fde0a5aef73).
 
-The [decode kernel](mingpt/paged_decode.py#L101) requires FP32 and power-of-two
+The [decode kernel](mingpt/paged_decode.py#L103) supports BF16 and FP32 and requires power-of-two
 head and page sizes. The benchmark uses 64 channels per head and 128 tokens
 per page. PyTorch handles multiple new tokens after a cached prefix.
 Training and full prefill still use SDPA for attention.
@@ -611,12 +631,20 @@ python -m benchmarks.run --generate
 [`KV_HEADS`](benchmarks/run.py#L17) defaults to 2 (GQA). Set it to 1 for MQA
 or 6 for MHA and rerun both commands. Each setting changes the shape of the
 [projection weights](mingpt/model.py#L72) and gets its own checkpoint.
-Both additional benchmarks use the selected checkpoint.
+The default requires a BF16-capable GPU. To compare generation on the same
+checkpoint, change [`INFERENCE_DTYPE`](benchmarks/run.py#L19) to `torch.float32`
+and rerun `--generate`. This replaces the previous generation results.
+
+With BF16, full and partial prefill can round scores differently. A single
+different greedy choice changes the input for every subsequent step.
+In the prefix benchmark, all 32 first tokens matched with reuse on and off,
+but only 7 of 32 complete BF16 continuations matched. FP32 still requires
+exact agreement and matched all 4,096 tokens.
 
 - `python -m benchmarks.batch` compares static and paged caches under a fixed KV budget with prefix reuse off (`batch.json`).
 - `python -m benchmarks.batch --prefix` compares sequential requests with prefix reuse off and on (`prefix.json`).
 
-Training saves `model.pt` and `train.json` in `benchmark-results/kv-2/` for GQA. Generation
+Training saves `model.pt` and `train.json` in `benchmark-results/bf16/kv-2/` for GQA. Generation
 loads the checkpoint in a fresh process and writes `generate.json` and
 `sample.txt`. The [settings at the top of the script](benchmarks/run.py#L13)
 control the data path, output directory and number of runs. Change `OUT`
@@ -630,12 +658,12 @@ to keep a separate run.
 | Parameters | 11,483,904 through step 06, 10,697,472 with RoPE, 10,301,184 with GQA, 10,005,504 with MQA |
 | Architecture | 6 layers, 6 query heads, embedding size 384 |
 | Context | 2,048 characters |
-| Training settings | FP32, seed 42, dropout 0 |
+| Training settings | Seed 42, dropout 0, FP32 through step 08, mixed BF16/FP32 in step 09 |
 | Hardware and software | RTX 4090, PyTorch 2.9.1, CUDA 12.8 |
 
 Peak memory is the maximum [tensor memory allocated by PyTorch](https://docs.pytorch.org/docs/stable/notes/cuda#memory-management)
-in each process. The six [causal masks](mingpt/model.py#L79) alone occupy 96 MiB
-at this context length. Each layer stores a 2,048 × 2,048 matrix in FP32.
+in each process. The six [causal masks](mingpt/model.py#L79) occupy 96 MiB in FP32
+and 48 MiB in BF16 at this context length.
 
 ### Training
 
@@ -651,12 +679,15 @@ batches and validation loss on one fixed batch from the remaining 10%.
 | 08 MHA (reference) | 246.33 | 166,278 | 4,510.16 | 4.277 → 1.231 | 4.282 → 1.514 |
 | 08 GQA | 244.78 | 167,337 | 4,591.64 | 4.171 → 1.269 | 4.171 → 1.491 |
 | 08 MQA | 246.11 | 166,429 | 4,540.26 | 4.206 → 1.221 | 4.207 → 1.503 |
+| 09 GQA mixed precision | 128.51 | 318,728 | 3,655.01 | 4.171 → 1.270 | 4.171 → 1.498 |
 
 The baseline row covers the first 2,500 steps of a 5,000-step experiment used
 to choose the default. Of the checkpoints saved every 500 steps, the one at
 step 2,500 had the lowest loss on the full validation split (1.565).
 
-Steps 01 through 06 reuse the step 00 checkpoint. Steps 07 and 08 train from scratch.
+Steps 01 through 06 reuse the step 00 checkpoint. Steps 07 through 09 train from scratch.
+Step 09 measures validation loss in FP32. Mixed precision cut GQA training
+time from 244.78 to 128.51 seconds on the same token budget.
 The switch to SDPA in step 02b also affects training time and memory use.
 
 #### Training step comparison
@@ -701,12 +732,14 @@ single-token inputs. The last prediction never goes back into the model.
 | 03 Static KV cache | 3.311 | 0.851 | 1,168.63 | 455.47 | 235.46 | 36.00 |
 | 04a Paged KV cache | 3.565 | 1.022 | 973.79 | 541.07 | 225.46 | 36.00 |
 | 05a PagedAttention in PyTorch | 3.550 | 6.046 | 165.53 | 3,286.79 | 225.46 | 36.00 |
-| 05b PagedAttention in Triton | 3.211 | 0.780 | 1,274.02 | **406.20** | 225.46 | 36.00 |
+| 05b PagedAttention in Triton | 3.211 | 0.780 | 1,274.02 | 406.20 | 225.46 | 36.00 |
 | 06 Prefix caching (reuse off) | 3.228 | 0.783 | 1,269.57 | 408.66 | 225.46 | 36.00 |
 | 07 RoPE | 3.504 | 1.220 | 816.42 | 631.40 | 217.14 | 36.00 |
 | 08 MHA (reference) | 3.260 | 0.775 | 1,281.67 | 411.73 | 220.96 | 36.00 |
 | 08 GQA | 3.286 | 0.788 | 1,262.00 | 417.58 | 197.19 | 12.00 |
-| 08 MQA | **3.156** | **0.751** | **1,322.89** | 408.93 | **191.57** | 6.00 |
+| 08 MQA | 3.156 | 0.751 | 1,322.89 | 408.93 | 191.57 | 6.00 |
+| 09 GQA FP32 reference | 3.197 | 0.775 | 1,281.96 | **401.72** | 197.19 | 12.00 |
+| 09 GQA BF16 | **1.089** | **0.745** | **1,340.36** | 405.40 | **104.31** | 6.00 |
 
 The table keeps the original measurements for earlier steps. Individual step
 descriptions include paired runs to compare implementations under similar conditions.

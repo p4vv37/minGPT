@@ -5,7 +5,7 @@ from statistics import median
 
 import torch
 
-from benchmarks.run import DATA, DEVICE, OUT, WARMUPS, clock, encode, make_model
+from benchmarks.run import DATA, DEVICE, INFERENCE_DTYPE, OUT, WARMUPS, clock, encode, make_model
 from mingpt.cache import PagePool, PagedCache, StaticCache
 
 KV_MIB = 288
@@ -106,9 +106,13 @@ def prefix_benchmark(model, vocab):
                     stats["later_ms"].extend(ttft[1:])
                 else:
                     stats["seconds"].append(seconds)
-            if not torch.equal(*outputs):
+            # BF16 rounding can change a greedy choice and every token that follows.
+            if INFERENCE_DTYPE == torch.float32 and not torch.equal(*outputs):
                 raise ValueError("Prefix reuse changed the generated tokens")
 
+    identical = (outputs[0] == outputs[1]).all(dim=1).sum().item()
+    result["identical_continuations"] = identical
+    print(f"Identical greedy continuations with and without reuse: {identical}/{requests}")
     for name in ("off", "on"):
         stats = result[name]
         seconds = median(stats["seconds"])
@@ -149,7 +153,7 @@ def main():
     if sys.argv[1:] not in ([], ["--prefix"]):
         sys.exit("Usage: python -m benchmarks.batch [--prefix]")
     state = torch.load(OUT / "model.pt", map_location="cpu", weights_only=True)
-    model = make_model(state["vocab"]).eval()
+    model = make_model(state["vocab"], INFERENCE_DTYPE).eval()
     model.load_state_dict(state["model"])
     if sys.argv[1:]:
         name, result = "prefix", prefix_benchmark(model, state["vocab"])

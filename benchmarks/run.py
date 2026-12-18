@@ -15,7 +15,8 @@ STEPS, NEW_TOKENS = 2500, 512
 WARMUPS, REPEATS, TTFT_REPEATS = 5, 20, 100
 DATA = Path("projects/chargpt/input.txt")
 KV_HEADS = 2  # 6 = MHA, 2 = GQA, 1 = MQA
-OUT = Path(f"benchmark-results/kv-{KV_HEADS}")
+OUT = Path(f"benchmark-results/bf16/kv-{KV_HEADS}")
+INFERENCE_DTYPE = torch.bfloat16
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 HAMLET = """HAMLET:
 To be, or not to be, that is the question:
@@ -24,14 +25,14 @@ The slings and arrows of outrageous fortune,
 """
 
 
-def make_model(vocab):
+def make_model(vocab, dtype=torch.float32):
     cfg = GPT.get_default_config()
     cfg.model_type = None
     cfg.n_kv_head = KV_HEADS
     cfg.n_layer, cfg.n_head, cfg.n_embd = 6, 6, 384
     cfg.block_size, cfg.vocab_size = CONTEXT, len(vocab)
     cfg.embd_pdrop = cfg.resid_pdrop = cfg.attn_pdrop = 0.0
-    return GPT(cfg).to(DEVICE)
+    return GPT(cfg).to(device=DEVICE, dtype=dtype)
 
 
 def encode(text, vocab):
@@ -76,7 +77,9 @@ def train():
     start = clock()
     for step in range(1, STEPS + 1):
         optimizer.zero_grad(set_to_none=True)
-        loss = model(*batch(training, rng))[1]
+        # Keep weights and optimizer state in FP32. Autocast only the forward pass.
+        with torch.autocast(DEVICE, dtype=torch.bfloat16):
+            loss = model(*batch(training, rng))[1]
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_norm_clip)
         optimizer.step()
@@ -138,7 +141,7 @@ def write_sample(model, vocab, fallback):
 def generate():
     state = torch.load(OUT / "model.pt", map_location="cpu", weights_only=True)
     vocab = state["vocab"]
-    model = make_model(vocab).eval()
+    model = make_model(vocab, INFERENCE_DTYPE).eval()
     model.load_state_dict(state["model"])
     prompt = state["prompt"].to(DEVICE)[None]
 
@@ -157,7 +160,7 @@ def generate():
 
     times, kv_bytes = token_times(model, prompt)
     sample = write_sample(model, vocab, state["prompt"])
-    return dict(prompt_tokens=prompt.size(1), new_tokens=NEW_TOKENS, duration_ms=durations,
+    return dict(dtype=str(INFERENCE_DTYPE), prompt_tokens=prompt.size(1), new_tokens=NEW_TOKENS, duration_ms=durations,
                 median_ms=total, p95_ms=quantiles(durations, n=20, method="inclusive")[-1],
                 ttft_ms=ttft, first_token_ms=first, decode_ms=(total - ttft) / (NEW_TOKENS - 1),
                 tokens_per_second=NEW_TOKENS * 1000 / total, token_ms=times,

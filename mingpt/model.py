@@ -80,7 +80,7 @@ class CausalSelfAttention(nn.Module):
                                      .view(1, 1, config.block_size, config.block_size))
 
     def sdpa(self, q, k, v, **kwargs):
-        # Match query heads for FP32 SDPA only. Cached K/V stay compact.
+        # Match query heads for SDPA only. Cached K/V stay compact.
         group_size = self.n_head // self.n_kv_head
         if group_size > 1:
             k = k.repeat_interleave(group_size, dim=1)
@@ -168,7 +168,7 @@ class CausalSelfAttention(nn.Module):
             paged_prefix_len = cache.lengths[layer]
             if not paged_prefix_len:
                 # SDPA computes prefill attention. This kernel only stores the prompt.
-                if k.is_cuda and k.dtype == torch.float32:
+                if k.is_cuda and k.dtype in (torch.float32, torch.bfloat16):
                     from mingpt.paged_decode import write_prompt
                     write_prompt(k, v, cache, layer)
                 else:
@@ -471,7 +471,7 @@ class GPT(nn.Module):
         for _ in range(max_new_tokens):
             logits, _ = self(idx_cond, cache=cache)
             # pluck the logits at the final step and scale by desired temperature
-            logits = logits[:, -1, :] / temperature
+            logits = logits[:, -1, :].float() / temperature
             # optionally crop the logits to only the top k options
             if top_k is not None:
                 v, _ = torch.topk(logits, top_k)
